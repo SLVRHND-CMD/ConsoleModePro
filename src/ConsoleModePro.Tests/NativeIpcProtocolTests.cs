@@ -1,0 +1,43 @@
+using System.Runtime.InteropServices;
+using ConsoleModePro.Services;
+using Xunit;
+
+namespace ConsoleModePro.Tests;
+
+public sealed class NativeIpcProtocolTests
+{
+    [Fact]
+    public void NativeIpcBlock_MatchesCppLayoutExactly()
+    {
+        Assert.Equal(256, Marshal.SizeOf<NativeIpcBlock>());
+        Assert.Equal(0, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.Magic)).ToInt32());
+        Assert.Equal(8, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.ConfigSequence)).ToInt32());
+        Assert.Equal(16, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.TargetFpsNum)).ToInt32());
+        Assert.Equal(32, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.HookedPid)).ToInt32());
+        Assert.Equal(40, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.FrameCount)).ToInt32());
+        Assert.Equal(48, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.LastFrameTimeUs)).ToInt32());
+        Assert.Equal(56, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.AvgFpsX100)).ToInt32());
+        Assert.Equal(64, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.HeartbeatMs)).ToInt32());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("Global")]
+    [InlineData("ConsoleModePro.exe")]
+    [InlineData(@"C:\Games\Tools\ConsoleModePro.exe")]
+    [InlineData("ConsoleMode.exe")]
+    [InlineData("explorer.exe")]
+    [InlineData("dwm.exe")]
+    public void ProtectedExecutables_AreBlocked(string exe)
+    {
+        Assert.True(NativeEngineService.CheckProtectedExecutable(exe));
+    }
+
+    [Theory]
+    [InlineData("eldenring.exe")]
+    [InlineData(@"D:\Steam\Cyberpunk2077.exe")]
+    public void NormalGameExecutables_AreAllowed(string exe)
+    {
+        Assert.False(NativeEngineService.CheckProtectedExecutable(exe));
+    }
+}

@@ -1,0 +1,266 @@
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Threading;
+using ConsoleModePro.Models;
+using ConsoleModePro.Services;
+using ConsoleModePro.Services.Interfaces;
+using ConsoleModePro.UI;
+using Microsoft.Win32;
+using Application = System.Windows.Application;
+using MessageBox = System.Windows.MessageBox;
+
+namespace ConsoleModePro;
+
+public partial class App : Application
+{
+    private const string SingleInstanceMutexName = @"Local\ConsoleModePro_SingleInstance_Mutex";
+    private const string ShowWindowEventName = @"Local\ConsoleModePro_ShowWindow_Event";
+
+    private Mutex? _singleInstanceMutex;
+    private EventWaitHandle? _showWindowEvent;
+    private CancellationTokenSource? _shutdownCts;
+    private Task? _showWindowListenerTask;
+    private bool _ownsMutex;
+    private bool _isShuttingDown;
+
+    private IAppLogger _logger = NullAppLogger.Instance;
+    private IConfigStore? _configStore;
+    private INativeEngineService? _nativeEngine;
+    private ProcessWatcher? _processWatcher;
+    private SessionOrchestrator? _orchestrator;
+    private TrayManager? _trayManager;
+    private MainWindow? _mainWindow;
+    private SessionState _lastObservedState = SessionState.Idle;
+
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        _singleInstanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool createdNew);
+        _ownsMutex = createdNew;
+        if (!createdNew)
+        {
+            if (!TrySignalExistingInstance())
+            {
+                MessageBox.Show(
+                    "ConsoleMode Pro is already running in the system tray.",
+                    "ConsoleMode Pro",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
+            }
+
+            Shutdown();
+            return;
+        }
+
+        _logger = new AppLogger();
+        string version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? "1.0";
+        _logger.Info("App", $"ConsoleMode Pro v{version} starting on {Environment.OSVersion}. Log file: '{_logger.CurrentLogFilePath}'.");
+
+        SystemEvents.SessionEnding += OnSystemSessionEnding;
+
+        _showWindowEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowWindowEventName);
+        _shutdownCts = new CancellationTokenSource();
+        _showWindowListenerTask = Task.Run(() => ListenForShowWindowSignal(_showWindowEvent, _shutdownCts.Token));
+
+        _configStore = new ConfigStore(_logger);
+        IDisplayService displayService = new DisplayService(_logger);
+        _nativeEngine = new NativeEngineService(_logger);
+        IVrrProvider vrrProvider = new NoOpVrrProvider();
+        IStartupService startupService = new StartupService(_logger);
+        _processWatcher = new ProcessWatcher(_logger);
+
+        _orchestrator = new SessionOrchestrator(
+            displayService,
+            _nativeEngine,
+            _processWatcher,
+            vrrProvider,
+            _configStore,
+            _logger);
+
+        _orchestrator.RecoverIfNeeded();
+        _orchestrator.SyncWatchedProcesses();
+        _processWatcher.Start();
+
+        _trayManager = new TrayManager(
+            onOpenRequested: () => SafeBeginInvoke(ShowMainWindow),
+            onDeactivateRequested: () => SafeBeginInvoke(() => _orchestrator?.Deactivate()),
+            onOpenLogsRequested: () => SafeBeginInvoke(OpenLogsFolder),
+            onExitRequested: () => SafeBeginInvoke(ShutdownApplication));
+
+        _lastObservedState = _orchestrator.State;
+        _orchestrator.StateChanged += OnOrchestratorStateChanged;
+
+        _mainWindow = new MainWindow(
+            displayService,
+            _nativeEngine,
+            _processWatcher,
+            _configStore,
+            startupService,
+            _orchestrator,
+            _logger,
+            OpenLogsFolder);
+
+        AppConfig config = _configStore.LoadConfig();
+        bool startInTrayArg = e.Args.Any(arg =>
+            string.Equals(arg, StartupService.TrayArgument, StringComparison.OrdinalIgnoreCase));
+
+        if (!startInTrayArg && !config.Global.StartMinimizedToTray)
+        {
+            _mainWindow.Show();
+        }
+    }
+
+    private static bool TrySignalExistingInstance()
+    {
+        try
+        {
+            using var existingEvent = EventWaitHandle.OpenExisting(ShowWindowEventName);
+            return existingEvent.Set();
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void ListenForShowWindowSignal(EventWaitHandle showEvent, CancellationToken token)
+    {
+        WaitHandle[] handles = [showEvent, token.WaitHandle];
+        while (!token.IsCancellationRequested)
+        {
+            int signaledIndex = WaitHandle.WaitAny(handles);
+            if (signaledIndex == 0 && !token.IsCancellationRequested)
+            {
+                SafeBeginInvoke(ShowMainWindow);
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+
+    private void OnSystemSessionEnding(object sender, SessionEndingEventArgs e)
+    {
+        _orchestrator?.Deactivate();
+    }
+
+    private void OnOrchestratorStateChanged(SessionState state, string statusMessage)
+    {
+        SafeBeginInvoke(() =>
+        {
+            _trayManager?.UpdateStatus(state, statusMessage);
+
+            bool shouldNotify = _configStore?.LoadConfig().Global.ShowTrayNotifications ?? true;
+            if (shouldNotify && _trayManager is not null && state != _lastObservedState)
+            {
+                if (state != SessionState.Idle)
+                {
+                    _trayManager.ShowNotification("ConsoleMode Pro Active", statusMessage, isWarning: false);
+                }
+                else
+                {
+                    _trayManager.ShowNotification("ConsoleMode Pro", "Restored desktop refresh rate and cleared native frame cap.");
+                }
+            }
+
+            _lastObservedState = state;
+        });
+    }
+
+    private void ShowMainWindow()
+    {
+        if (_mainWindow is null)
+        {
+            return;
+        }
+
+        if (!_mainWindow.IsVisible)
+        {
+            _mainWindow.Show();
+        }
+
+        if (_mainWindow.WindowState == WindowState.Minimized)
+        {
+            _mainWindow.WindowState = WindowState.Normal;
+        }
+
+        _mainWindow.Activate();
+    }
+
+    private void OpenLogsFolder()
+    {
+        try
+        {
+            string logDir = _logger.LogDirectory;
+            if (!string.IsNullOrWhiteSpace(logDir))
+            {
+                Directory.CreateDirectory(logDir);
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = logDir,
+                    UseShellExecute = true
+                });
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("App", "Failed to open logs folder.", ex);
+        }
+    }
+
+    private void ShutdownApplication()
+    {
+        if (_isShuttingDown)
+        {
+            return;
+        }
+
+        _isShuttingDown = true;
+        _mainWindow?.AllowRealClose();
+        Shutdown();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        SystemEvents.SessionEnding -= OnSystemSessionEnding;
+        _shutdownCts?.Cancel();
+        _showWindowEvent?.Set();
+
+        if (_orchestrator is not null)
+        {
+            _orchestrator.StateChanged -= OnOrchestratorStateChanged;
+            _orchestrator.Deactivate();
+            _orchestrator.Dispose();
+        }
+
+        _processWatcher?.Dispose();
+        _nativeEngine?.Dispose();
+        _trayManager?.Dispose();
+        _showWindowEvent?.Dispose();
+        _shutdownCts?.Dispose();
+
+        if (_ownsMutex)
+        {
+            _singleInstanceMutex?.ReleaseMutex();
+        }
+
+        _singleInstanceMutex?.Dispose();
+        base.OnExit(e);
+    }
+
+    private void SafeBeginInvoke(Action action)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished)
+        {
+            return;
+        }
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Normal, action);
+    }
+}

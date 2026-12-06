@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>ConsoleModePro</AssemblyName>
+    <RootNamespace>ConsoleModePro</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ConsoleModePro.Tests" />
+  </ItemGroup>
+
+  <!-- Copy built native hook DLL into output directory if present -->
+  <ItemGroup Condition="Exists('..\..\build-native\$(Configuration)\ConsoleModePro.Hook.x64.dll')">
+    <Content Include="..\..\build-native\$(Configuration)\ConsoleModePro.Hook.x64.dll">
+      <Link>ConsoleModePro.Hook.x64.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
+
+</Project>

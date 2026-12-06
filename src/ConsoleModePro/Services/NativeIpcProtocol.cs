@@ -1,0 +1,54 @@
+using System.Runtime.InteropServices;
+
+namespace ConsoleModePro.Services;
+
+public enum NativeGraphicsApi : uint
+{
+    Unknown = 0,
+    DirectX11 = 1,
+    DirectX12 = 2,
+    Vulkan = 3,
+    OpenGL = 4
+}
+
+[Flags]
+public enum NativeFeatureFlags : uint
+{
+    None = 0,
+    ForceFlipModel = 1u << 0,
+    AllowTearing = 1u << 1,
+    EnableOverlay = 1u << 2,
+    FrameGenX2 = 1u << 3,
+    FrameGenX3 = 1u << 4
+}
+
+/// <summary>
+/// Binary-compatible C# mirror of consolemode::ipc::IpcBlock in native/ConsoleModePro.Hook/include/consolemode/ipc_protocol.h.
+/// Must remain exactly 256 bytes with matching field offsets.
+/// </summary>
+[StructLayout(LayoutKind.Explicit, Size = 256, Pack = 8)]
+public unsafe struct NativeIpcBlock
+{
+    public const uint IpcMagic = 0x434D5031u; // "CMP1"
+    public const uint IpcVersion = 1u;
+    public const string SharedMemoryName = @"Local\ConsoleModePro_IPC_v1";
+
+    [FieldOffset(0)] public uint Magic;
+    [FieldOffset(4)] public uint Version;
+    [FieldOffset(8)] public uint ConfigSequence;
+    [FieldOffset(12)] public uint TargetPid;
+    [FieldOffset(16)] public uint TargetFpsNum;
+    [FieldOffset(20)] public uint TargetFpsDen;
+    [FieldOffset(24)] public uint PacingMode;
+    [FieldOffset(28)] public uint Flags;
+
+    [FieldOffset(32)] public uint HookedPid;
+    [FieldOffset(36)] public uint GraphicsApi;
+    [FieldOffset(40)] public ulong FrameCount;
+    [FieldOffset(48)] public ulong LastFrameTimeUs;
+    [FieldOffset(56)] public uint AvgFpsX100;
+    [FieldOffset(60)] public uint ActiveFlags;
+    [FieldOffset(64)] public ulong HeartbeatMs;
+
+    [FieldOffset(72)] public fixed byte Reserved[184];
+}

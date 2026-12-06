@@ -1,0 +1,279 @@
+using ConsoleModePro.Models;
+using ConsoleModePro.Services.Interfaces;
+
+namespace ConsoleModePro.Services;
+
+public enum SessionState
+{
+    Idle,
+    ActiveAuto,
+    ActiveManual
+}
+
+public sealed class SessionOrchestrator : IDisposable
+{
+    private readonly IDisplayService _displayService;
+    private readonly INativeEngineService _nativeEngine;
+    private readonly IProcessWatcher _processWatcher;
+    private readonly IVrrProvider _vrrProvider;
+    private readonly IConfigStore _configStore;
+    private readonly IAppLogger _logger;
+    private readonly object _sync = new();
+
+    private SessionState _state = SessionState.Idle;
+    private GameProfile? _activeProfile;
+    private string _statusMessage = "Idle — waiting for a game.";
+    private bool _disposed;
+
+    public SessionOrchestrator(
+        IDisplayService displayService,
+        INativeEngineService nativeEngine,
+        IProcessWatcher processWatcher,
+        IVrrProvider vrrProvider,
+        IConfigStore configStore,
+        IAppLogger? logger = null)
+    {
+        _displayService = displayService;
+        _nativeEngine = nativeEngine;
+        _processWatcher = processWatcher;
+        _vrrProvider = vrrProvider;
+        _configStore = configStore;
+        _logger = logger ?? NullAppLogger.Instance;
+
+        _processWatcher.ProfileProcessStarted += OnWatchedProcessStarted;
+        _processWatcher.ProfileProcessExited += OnWatchedProcessExited;
+    }
+
+    public event Action<SessionState, string>? StateChanged;
+
+    public SessionState State
+    {
+        get { lock (_sync) return _state; }
+    }
+
+    public GameProfile? ActiveProfile
+    {
+        get { lock (_sync) return _activeProfile?.Clone(); }
+    }
+
+    public string StatusMessage
+    {
+        get { lock (_sync) return _statusMessage; }
+    }
+
+    public void SyncWatchedProcesses()
+    {
+        AppConfig config = _configStore.LoadConfig();
+        var exes = config.Profiles
+            .Where(p => p.AutoApply && p.TargetFpsMode != TargetFpsMode.Off && !_nativeEngine.IsProtectedExecutable(p.ExeName))
+            .Select(p => NativeEngineService.NormalizeExeName(p.ExeName))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        _processWatcher.UpdateWatchedExecutables(exes);
+    }
+
+    public void RecoverIfNeeded()
+    {
+        RecoveryState? recovery = _configStore.LoadRecoveryState();
+        if (recovery is null)
+        {
+            return;
+        }
+
+        _logger.Warn("Orchestrator", $"Found unclean recovery state for '{recovery.ActiveExeName}'. Restoring...");
+
+        if (recovery.NativeEngineWasActive)
+        {
+            _nativeEngine.ClearActiveConfig();
+        }
+
+        bool displayRestored = true;
+        if (recovery.RefreshRateWasChanged && recovery.OriginalRefreshRateHz > 0)
+        {
+            DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
+            if (!recovery.AppliedRefreshRateHz.HasValue || caps.CurrentRefreshRateHz == recovery.AppliedRefreshRateHz.Value)
+            {
+                displayRestored = _displayService.SetRefreshRate(recovery.OriginalRefreshRateHz);
+            }
+        }
+
+        if (displayRestored)
+        {
+            _configStore.ClearRecoveryState();
+        }
+    }
+
+    public bool ActivateProfile(GameProfile profile, bool isManual)
+    {
+        if (profile is null)
+        {
+            return false;
+        }
+
+        string exeName = NativeEngineService.NormalizeExeName(profile.ExeName);
+        if (_nativeEngine.IsProtectedExecutable(exeName))
+        {
+            SetState(SessionState.Idle, null, $"Blocked protected executable '{exeName}'.");
+            return false;
+        }
+
+        if (profile.TargetFpsMode == TargetFpsMode.Off)
+        {
+            SetState(SessionState.Idle, null, $"Profile '{profile.DisplayName}' is set to Off.");
+            return false;
+        }
+
+        lock (_sync)
+        {
+            DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
+            if (!caps.IsModeSupported(profile.TargetFpsMode, profile.SyncStrategy))
+            {
+                SetState(SessionState.Idle, null, $"Display does not support {profile.TargetFpsMode} ({profile.SyncStrategy}).");
+                return false;
+            }
+
+            int? targetHz = caps.GetBestRefreshRateHz(profile.TargetFpsMode, profile.SyncStrategy);
+            RationalFps rationalFps = caps.GetTargetRationalFps(profile.TargetFpsMode, profile.CustomTargetFps, targetHz);
+
+            NativeFeatureFlags flags = NativeFeatureFlags.None;
+            if (profile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
+            if (profile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
+
+            bool needsHzChange = targetHz.HasValue && targetHz.Value != caps.CurrentRefreshRateHz;
+            var recovery = new RecoveryState
+            {
+                OriginalRefreshRateHz = caps.CurrentRefreshRateHz,
+                AppliedRefreshRateHz = needsHzChange ? targetHz : null,
+                ActiveExeName = exeName,
+                RefreshRateWasChanged = needsHzChange,
+                NativeEngineWasActive = true,
+                SavedAtUtc = DateTime.UtcNow
+            };
+            _configStore.SaveRecoveryStateAtomic(recovery);
+
+            NativeAttachResult attachResult = _nativeEngine.AttachAndConfigure(
+                exeName,
+                rationalFps,
+                profile.PacingMode,
+                flags);
+
+            if (!attachResult.Succeeded)
+            {
+                _configStore.ClearRecoveryState();
+                SetState(SessionState.Idle, null, $"Native Engine Warning: {attachResult.Message}");
+                return false;
+            }
+
+            if (needsHzChange && targetHz.HasValue)
+            {
+                if (!_displayService.SetRefreshRate(targetHz.Value))
+                {
+                    recovery.RefreshRateWasChanged = false;
+                    recovery.AppliedRefreshRateHz = null;
+                    _configStore.SaveRecoveryStateAtomic(recovery);
+                    _logger.Warn("Orchestrator", $"Could not switch display to {targetHz.Value}Hz; continuing with native frame pacing.");
+                }
+            }
+
+            if (profile.SyncStrategy == SyncStrategy.Vrr && _vrrProvider.IsSupported)
+            {
+                _vrrProvider.TrySetVrrEnabled(true);
+            }
+
+            string hzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
+            string fpsLabel = rationalFps.Denominator == 1
+                ? $"{rationalFps.Numerator} FPS"
+                : $"{rationalFps.EffectiveFps:0.00} FPS";
+
+            SessionState newState = isManual ? SessionState.ActiveManual : SessionState.ActiveAuto;
+            SetState(newState, profile.Clone(), $"Active: {profile.DisplayName} ({fpsLabel} @ {hzLabel})");
+            return true;
+        }
+    }
+
+    public void Deactivate()
+    {
+        lock (_sync)
+        {
+            _nativeEngine.ClearActiveConfig();
+
+            RecoveryState? recovery = _configStore.LoadRecoveryState();
+            AppConfig config = _configStore.LoadConfig();
+
+            if (recovery is not null &&
+                recovery.RefreshRateWasChanged &&
+                recovery.OriginalRefreshRateHz > 0 &&
+                config.Global.RestoreRefreshRateOnExit)
+            {
+                _displayService.SetRefreshRate(recovery.OriginalRefreshRateHz);
+            }
+
+            _configStore.ClearRecoveryState();
+            SetState(SessionState.Idle, null, "Idle — desktop restored.");
+        }
+    }
+
+    private void OnWatchedProcessStarted(object? sender, string exeName)
+    {
+        lock (_sync)
+        {
+            if (_state != SessionState.Idle)
+            {
+                return;
+            }
+
+            AppConfig config = _configStore.LoadConfig();
+            GameProfile? match = config.Profiles.FirstOrDefault(p =>
+                p.AutoApply &&
+                string.Equals(
+                    NativeEngineService.NormalizeExeName(p.ExeName),
+                    NativeEngineService.NormalizeExeName(exeName),
+                    StringComparison.OrdinalIgnoreCase));
+
+            if (match is not null)
+            {
+                ActivateProfile(match, isManual: false);
+            }
+        }
+    }
+
+    private void OnWatchedProcessExited(object? sender, string exeName)
+    {
+        lock (_sync)
+        {
+            if (_state != SessionState.ActiveAuto || _activeProfile is null)
+            {
+                return;
+            }
+
+            if (string.Equals(
+                NativeEngineService.NormalizeExeName(_activeProfile.ExeName),
+                NativeEngineService.NormalizeExeName(exeName),
+                StringComparison.OrdinalIgnoreCase))
+            {
+                Deactivate();
+            }
+        }
+    }
+
+    private void SetState(SessionState state, GameProfile? activeProfile, string message)
+    {
+        _state = state;
+        _activeProfile = activeProfile;
+        _statusMessage = message;
+        StateChanged?.Invoke(state, message);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        _processWatcher.ProfileProcessStarted -= OnWatchedProcessStarted;
+        _processWatcher.ProfileProcessExited -= OnWatchedProcessExited;
+    }
+}

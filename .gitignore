@@ -1,0 +1,24 @@
+# .NET / Visual Studio
+bin/
+obj/
+.vs/
+*.user
+*.suo
+releases/
+
+# CMake / C++
+build/
+build-native/
+out/
+_deps/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.exe
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db

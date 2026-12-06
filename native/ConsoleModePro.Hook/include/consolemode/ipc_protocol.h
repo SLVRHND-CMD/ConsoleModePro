@@ -1,0 +1,71 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace consolemode::ipc {
+
+inline constexpr uint32_t kIpcMagic = 0x434D5031u; // "CMP1"
+inline constexpr uint32_t kIpcVersion = 1u;
+inline constexpr const wchar_t* kSharedMemoryName = L"Local\\ConsoleModePro_IPC_v1";
+
+enum class PacingMode : uint32_t {
+    HybridWait = 0,
+    WaitableSwapChain = 1,
+    BusyWait = 2,
+};
+
+enum class GraphicsApi : uint32_t {
+    Unknown = 0,
+    DirectX11 = 1,
+    DirectX12 = 2,
+    Vulkan = 3,
+    OpenGL = 4,
+};
+
+enum FeatureFlags : uint32_t {
+    FlagNone = 0,
+    FlagForceFlipModel = 1u << 0,
+    FlagAllowTearing = 1u << 1,
+    FlagEnableOverlay = 1u << 2,
+    FlagFrameGenX2 = 1u << 3,
+    FlagFrameGenX3 = 1u << 4,
+};
+
+#pragma pack(push, 8)
+struct IpcBlock {
+    // Host-written configuration (bytes 0..31)
+    uint32_t magic;
+    uint32_t version;
+    uint32_t config_sequence;
+    uint32_t target_pid;
+    uint32_t target_fps_num;
+    uint32_t target_fps_den;
+    uint32_t pacing_mode;
+    uint32_t flags;
+
+    // Hook-written live telemetry (bytes 32..71)
+    uint32_t hooked_pid;
+    uint32_t graphics_api;
+    uint64_t frame_count;
+    uint64_t last_frametime_us;
+    uint32_t avg_fps_x100;
+    uint32_t active_flags;
+    uint64_t heartbeat_ms;
+
+    // Reserved for future milestones (OSD, Frame Gen parameters, VRR telemetry)
+    uint8_t reserved[184];
+};
+#pragma pack(pop)
+
+static_assert(sizeof(IpcBlock) == 256, "IpcBlock must be exactly 256 bytes");
+static_assert(offsetof(IpcBlock, magic) == 0);
+static_assert(offsetof(IpcBlock, config_sequence) == 8);
+static_assert(offsetof(IpcBlock, target_fps_num) == 16);
+static_assert(offsetof(IpcBlock, hooked_pid) == 32);
+static_assert(offsetof(IpcBlock, frame_count) == 40);
+static_assert(offsetof(IpcBlock, last_frametime_us) == 48);
+static_assert(offsetof(IpcBlock, avg_fps_x100) == 56);
+static_assert(offsetof(IpcBlock, heartbeat_ms) == 64);
+
+} // namespace consolemode::ipc

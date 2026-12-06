@@ -1,0 +1,167 @@
+using System.IO;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ConsoleModePro.Models;
+using ConsoleModePro.Services.Interfaces;
+
+namespace ConsoleModePro.Services;
+
+public sealed class ConfigStore : IConfigStore
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() }
+    };
+
+    private readonly object _ioLock = new();
+    private readonly IAppLogger _logger;
+    private readonly string _configPath;
+    private readonly string _recoveryPath;
+
+    public ConfigStore(IAppLogger? logger = null)
+        : this(
+            Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "ConsoleModePro"),
+            logger)
+    {
+    }
+
+    public ConfigStore(string dataDirectory, IAppLogger? logger = null)
+    {
+        DataDirectory = dataDirectory;
+        _logger = logger ?? NullAppLogger.Instance;
+        _configPath = Path.Combine(DataDirectory, "config.json");
+        _recoveryPath = Path.Combine(DataDirectory, "recovery.json");
+    }
+
+    public string DataDirectory { get; }
+
+    public AppConfig LoadConfig()
+    {
+        lock (_ioLock)
+        {
+            if (!File.Exists(_configPath))
+            {
+                return new AppConfig();
+            }
+
+            try
+            {
+                string json = File.ReadAllText(_configPath);
+                return JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) ?? new AppConfig();
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Config", $"Failed to load config from '{_configPath}'; backing up corrupt file and falling back to defaults.", ex);
+                BackupCorruptFile(_configPath);
+                return new AppConfig();
+            }
+        }
+    }
+
+    public void SaveConfig(AppConfig config)
+    {
+        lock (_ioLock)
+        {
+            WriteAtomicJson(_configPath, config);
+        }
+    }
+
+    public RecoveryState? LoadRecoveryState()
+    {
+        lock (_ioLock)
+        {
+            if (!File.Exists(_recoveryPath))
+            {
+                return null;
+            }
+
+            try
+            {
+                string json = File.ReadAllText(_recoveryPath);
+                return JsonSerializer.Deserialize<RecoveryState>(json, JsonOptions);
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Config", $"Failed to load recovery state from '{_recoveryPath}'; backing up corrupt file.", ex);
+                BackupCorruptFile(_recoveryPath);
+                return null;
+            }
+        }
+    }
+
+    public void SaveRecoveryStateAtomic(RecoveryState state)
+    {
+        lock (_ioLock)
+        {
+            WriteAtomicJson(_recoveryPath, state);
+        }
+    }
+
+    public void ClearRecoveryState()
+    {
+        lock (_ioLock)
+        {
+            if (File.Exists(_recoveryPath))
+            {
+                File.Delete(_recoveryPath);
+            }
+        }
+    }
+
+    private void BackupCorruptFile(string filePath)
+    {
+        if (!File.Exists(filePath))
+        {
+            return;
+        }
+
+        try
+        {
+            string baseName = Path.GetFileNameWithoutExtension(filePath);
+            string backupName = $"{baseName}.corrupt-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..6]}.json";
+            string backupPath = Path.Combine(DataDirectory, backupName);
+            File.Move(filePath, backupPath, overwrite: true);
+            _logger.Warn("Config", $"Backed up corrupt file '{filePath}' to '{backupPath}'.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Config", $"Failed to back up corrupt file '{filePath}'.", ex);
+        }
+    }
+
+    private void WriteAtomicJson<T>(string targetPath, T value)
+    {
+        Directory.CreateDirectory(DataDirectory);
+        string tempPath = $"{targetPath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            byte[] utf8Json = JsonSerializer.SerializeToUtf8Bytes(value, JsonOptions);
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(utf8Json, 0, utf8Json.Length);
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tempPath))
+                {
+                    File.Delete(tempPath);
+                }
+            }
+            catch
+            {
+                // Best-effort temp file cleanup.
+            }
+
+            throw;
+        }
+    }
+}

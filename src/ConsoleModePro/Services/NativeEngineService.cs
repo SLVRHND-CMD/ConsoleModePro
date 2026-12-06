@@ -1,0 +1,393 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
+using System.Text;
+using ConsoleModePro.Models;
+using ConsoleModePro.Services.Interfaces;
+
+namespace ConsoleModePro.Services;
+
+public sealed class NativeEngineService : INativeEngineService
+{
+    public const string HookDllFileName = "ConsoleModePro.Hook.x64.dll";
+
+    private static readonly HashSet<string> ProtectedExecutables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "",
+        "Global",
+        "ConsoleModePro.exe",
+        "ConsoleMode.exe",
+        "explorer.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "lsass.exe",
+        "winlogon.exe",
+        "services.exe"
+    };
+
+    private readonly IAppLogger _logger;
+    private readonly string _hookDllPath;
+    private readonly HashSet<uint> _injectedPids = [];
+    private readonly object _sync = new();
+
+    private MemoryMappedFile? _mmf;
+    private MemoryMappedViewAccessor? _accessor;
+    private uint _configSequence;
+    private bool _disposed;
+
+    public NativeEngineService(IAppLogger? logger = null, string? hookDllPath = null)
+    {
+        _logger = logger ?? NullAppLogger.Instance;
+        _hookDllPath = hookDllPath ?? Path.Combine(AppContext.BaseDirectory, HookDllFileName);
+        TryInitializeIpc();
+    }
+
+    public static string NormalizeExeName(string? exeName)
+    {
+        if (string.IsNullOrWhiteSpace(exeName))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = exeName.Trim().Trim('"');
+        int lastSep = trimmed.LastIndexOfAny(['\\', '/']);
+        return lastSep >= 0 ? trimmed[(lastSep + 1)..] : trimmed;
+    }
+
+    public static bool CheckProtectedExecutable(string? exeName)
+    {
+        string normalized = NormalizeExeName(exeName);
+        return string.IsNullOrWhiteSpace(normalized) || ProtectedExecutables.Contains(normalized);
+    }
+
+    public bool IsProtectedExecutable(string? exeName) => CheckProtectedExecutable(exeName);
+
+    public NativeEngineStatus GetStatus()
+    {
+        lock (_sync)
+        {
+            bool dllPresent = File.Exists(_hookDllPath);
+            if (_accessor is null)
+            {
+                return new NativeEngineStatus(
+                    dllPresent,
+                    _hookDllPath,
+                    false,
+                    0,
+                    NativeGraphicsApi.Unknown,
+                    0,
+                    0,
+                    false);
+            }
+
+            _accessor.Read(0, out NativeIpcBlock block);
+            ulong nowMs = unchecked((ulong)Environment.TickCount64);
+            bool receiving = block.HookedPid != 0 &&
+                             block.HeartbeatMs != 0 &&
+                             nowMs >= block.HeartbeatMs &&
+                             (nowMs - block.HeartbeatMs) < 5000;
+
+            return new NativeEngineStatus(
+                dllPresent,
+                _hookDllPath,
+                true,
+                block.HookedPid,
+                (NativeGraphicsApi)block.GraphicsApi,
+                block.AvgFpsX100 / 100.0,
+                block.LastFrameTimeUs / 1000.0,
+                receiving);
+        }
+    }
+
+    public NativeAttachResult AttachAndConfigure(
+        string exeName,
+        RationalFps targetFps,
+        NativePacingMode pacingMode,
+        NativeFeatureFlags flags)
+    {
+        string normalized = NormalizeExeName(exeName);
+        if (IsProtectedExecutable(normalized))
+        {
+            return new NativeAttachResult(false, 0, $"'{normalized}' is protected and cannot be hooked.");
+        }
+
+        lock (_sync)
+        {
+            if (_accessor is null && !TryInitializeIpc())
+            {
+                return new NativeAttachResult(false, 0, "Failed to initialize shared-memory IPC.");
+            }
+
+            uint? pid = FindRunningProcessId(normalized);
+            if (!pid.HasValue)
+            {
+                return new NativeAttachResult(false, 0, $"Process '{normalized}' is not currently running.");
+            }
+
+            WriteIpcConfig(pid.Value, targetFps, pacingMode, flags);
+
+            if (!File.Exists(_hookDllPath))
+            {
+                return new NativeAttachResult(
+                    false,
+                    pid.Value,
+                    $"Native hook DLL not found at '{_hookDllPath}'. Build ConsoleModePro.Hook first.");
+            }
+
+            if (!_injectedPids.Contains(pid.Value))
+            {
+                if (!TryInjectDll(pid.Value, _hookDllPath, out string error))
+                {
+                    return new NativeAttachResult(false, pid.Value, error);
+                }
+
+                _injectedPids.Add(pid.Value);
+            }
+
+            _logger.Info("NativeEngine",
+                $"Attached to '{normalized}' (PID {pid.Value}) -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
+            return new NativeAttachResult(true, pid.Value, $"Hook active on {normalized} (PID {pid.Value}).");
+        }
+    }
+
+    public void ClearActiveConfig()
+    {
+        lock (_sync)
+        {
+            if (_accessor is null)
+            {
+                return;
+            }
+
+            WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None);
+            PruneExitedPids();
+        }
+    }
+
+    private bool TryInitializeIpc()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            _mmf = MemoryMappedFile.CreateOrOpen(
+                NativeIpcBlock.SharedMemoryName,
+                Marshal.SizeOf<NativeIpcBlock>(),
+                MemoryMappedFileAccess.ReadWrite);
+            _accessor = _mmf.CreateViewAccessor(0, Marshal.SizeOf<NativeIpcBlock>(), MemoryMappedFileAccess.ReadWrite);
+
+            NativeIpcBlock initBlock = new()
+            {
+                Magic = NativeIpcBlock.IpcMagic,
+                Version = NativeIpcBlock.IpcVersion,
+                ConfigSequence = ++_configSequence,
+                TargetFpsDen = 1
+            };
+            _accessor.Write(0, ref initBlock);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("NativeEngine", "Failed to create shared-memory IPC mapping.", ex);
+            return false;
+        }
+    }
+
+    private void WriteIpcConfig(
+        uint targetPid,
+        RationalFps targetFps,
+        NativePacingMode pacingMode,
+        NativeFeatureFlags flags)
+    {
+        if (_accessor is null)
+        {
+            return;
+        }
+
+        _accessor.Read(0, out NativeIpcBlock block);
+        block.Magic = NativeIpcBlock.IpcMagic;
+        block.Version = NativeIpcBlock.IpcVersion;
+        block.TargetPid = targetPid;
+        block.TargetFpsNum = targetFps.Numerator;
+        block.TargetFpsDen = targetFps.Denominator == 0 ? 1u : targetFps.Denominator;
+        block.PacingMode = (uint)pacingMode;
+        block.Flags = (uint)flags;
+        block.ConfigSequence = ++_configSequence;
+        _accessor.Write(0, ref block);
+    }
+
+    private static uint? FindRunningProcessId(string normalizedExe)
+    {
+        string targetNoExt = Path.GetFileNameWithoutExtension(normalizedExe);
+        try
+        {
+            foreach (Process proc in Process.GetProcessesByName(targetNoExt))
+            {
+                try
+                {
+                    if (!proc.HasExited)
+                    {
+                        return (uint)proc.Id;
+                    }
+                }
+                catch
+                {
+                    // Ignore inaccessible processes
+                }
+                finally
+                {
+                    proc.Dispose();
+                }
+            }
+        }
+        catch
+        {
+            // Ignore enumeration failure
+        }
+
+        return null;
+    }
+
+    private void PruneExitedPids()
+    {
+        List<uint> stale = [];
+        foreach (uint pid in _injectedPids)
+        {
+            try
+            {
+                using Process proc = Process.GetProcessById((int)pid);
+                if (proc.HasExited)
+                {
+                    stale.Add(pid);
+                }
+            }
+            catch
+            {
+                stale.Add(pid);
+            }
+        }
+
+        foreach (uint pid in stale)
+        {
+            _injectedPids.Remove(pid);
+        }
+    }
+
+    private bool TryInjectDll(uint pid, string fullDllPath, out string error)
+    {
+        error = string.Empty;
+        if (!OperatingSystem.IsWindows())
+        {
+            error = "Native DLL injection is only supported on Windows.";
+            return false;
+        }
+
+        nint hProcess = OpenProcess(
+            ProcessCreateThread | ProcessQueryInformation | ProcessVmOperation | ProcessVmWrite | ProcessVmRead,
+            false,
+            pid);
+        if (hProcess == 0)
+        {
+            int winErr = Marshal.GetLastWin32Error();
+            error = $"OpenProcess failed for PID {pid} (Win32 error {winErr}). Try running ConsoleMode Pro as Administrator if the game is elevated.";
+            return false;
+        }
+
+        nint remoteMem = 0;
+        nint hThread = 0;
+        try
+        {
+            byte[] pathBytes = Encoding.Unicode.GetBytes(fullDllPath + "\0");
+            remoteMem = VirtualAllocEx(hProcess, 0, (nuint)pathBytes.Length, MemCommit | MemReserve, PageReadWrite);
+            if (remoteMem == 0)
+            {
+                error = $"VirtualAllocEx failed (Win32 error {Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+
+            if (!WriteProcessMemory(hProcess, remoteMem, pathBytes, (nuint)pathBytes.Length, out _))
+            {
+                error = $"WriteProcessMemory failed (Win32 error {Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+
+            nint hKernel32 = GetModuleHandleW("kernel32.dll");
+            nint loadLibraryAddr = GetProcAddress(hKernel32, "LoadLibraryW");
+            if (loadLibraryAddr == 0)
+            {
+                error = "Could not resolve kernel32!LoadLibraryW.";
+                return false;
+            }
+
+            hThread = CreateRemoteThread(hProcess, 0, 0, loadLibraryAddr, remoteMem, 0, out _);
+            if (hThread == 0)
+            {
+                error = $"CreateRemoteThread failed (Win32 error {Marshal.GetLastWin32Error()}).";
+                return false;
+            }
+
+            WaitForSingleObject(hThread, 3000);
+            return true;
+        }
+        finally
+        {
+            if (hThread != 0) CloseHandle(hThread);
+            if (remoteMem != 0) VirtualFreeEx(hProcess, remoteMem, 0, MemRelease);
+            CloseHandle(hProcess);
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        ClearActiveConfig();
+        _accessor?.Dispose();
+        _mmf?.Dispose();
+    }
+
+    private const uint ProcessCreateThread = 0x0002;
+    private const uint ProcessVmOperation = 0x0008;
+    private const uint ProcessVmRead = 0x0010;
+    private const uint ProcessVmWrite = 0x0020;
+    private const uint ProcessQueryInformation = 0x0400;
+    private const uint MemCommit = 0x1000;
+    private const uint MemReserve = 0x2000;
+    private const uint MemRelease = 0x8000;
+    private const uint PageReadWrite = 0x04;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint VirtualAllocEx(nint hProcess, nint lpAddress, nuint dwSize, uint flAllocationType, uint flProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualFreeEx(nint hProcess, nint lpAddress, nuint dwSize, uint dwFreeType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteProcessMemory(nint hProcess, nint lpBaseAddress, byte[] lpBuffer, nuint nSize, out nuint lpNumberOfBytesWritten);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern nint GetModuleHandleW(string lpModuleName);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    private static extern nint GetProcAddress(nint hModule, string procName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint CreateRemoteThread(nint hProcess, nint lpThreadAttributes, nuint dwStackSize, nint lpStartAddress, nint lpParameter, uint dwCreationFlags, out uint lpThreadId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(nint hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(nint hObject);
+}

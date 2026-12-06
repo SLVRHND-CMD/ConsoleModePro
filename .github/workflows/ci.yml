@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Native Hook (CMake x64)
+        run: cmake -B build-native -A x64
+
+      - name: Build Native Hook (Release x64)
+        run: cmake --build build-native --config Release
+
+      - name: Run C++ Native Tests
+        run: ctest --test-dir build-native -C Release --output-on-failure
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build ConsoleModePro Solution
+        run: dotnet build ConsoleModePro.sln -c Release --nologo
+
+      - name: Run C# Unit Tests
+        run: dotnet test ConsoleModePro.sln -c Release --no-build --nologo
+
+  linux-native-pacer-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Test Platform-Independent C++20 Frame Pacer
+        run: |
+          cmake -B build-native -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-native
+          ctest --test-dir build-native --output-on-failure

@@ -1,0 +1,27 @@
+namespace ConsoleModePro.Models;
+
+public sealed class GlobalSettings
+{
+    public bool StartWithWindows { get; set; }
+    public bool StartMinimizedToTray { get; set; }
+    public bool RestoreRefreshRateOnExit { get; set; } = true;
+    public bool ShowTrayNotifications { get; set; } = true;
+    public SyncStrategy DefaultSyncStrategy { get; set; } = SyncStrategy.FixedIntegerRefresh;
+    public int QuickActivateDelaySeconds { get; set; } = 5;
+}
+
+public sealed class AppConfig
+{
+    public GlobalSettings Global { get; set; } = new();
+    public List<GameProfile> Profiles { get; set; } = [];
+}
+
+public sealed class RecoveryState
+{
+    public int OriginalRefreshRateHz { get; set; }
+    public int? AppliedRefreshRateHz { get; set; }
+    public string ActiveExeName { get; set; } = string.Empty;
+    public bool RefreshRateWasChanged { get; set; }
+    public bool NativeEngineWasActive { get; set; }
+    public DateTime SavedAtUtc { get; set; } = DateTime.UtcNow;
+}
