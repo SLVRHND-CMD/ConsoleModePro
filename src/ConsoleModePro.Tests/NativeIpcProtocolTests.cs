@@ -24,6 +24,11 @@ public sealed class NativeIpcProtocolTests
         Assert.Equal(84, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayPacingMode)).ToInt32());
         Assert.Equal(88, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayHudMode)).ToInt32());
         Assert.Equal(92, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayVisible)).ToInt32());
+        Assert.Equal(96, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.SharpnessPercent)).ToInt32());
+        Assert.Equal(100, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.PresentedFpsX100)).ToInt32());
+        Assert.Equal(104, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.GeneratedFrameCount)).ToInt32());
+        Assert.Equal(108, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.PostProcessStateFlags)).ToInt32());
+        Assert.Equal(112, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayFeatureFlags)).ToInt32());
     }
 
     [Theory]
@@ -64,7 +69,9 @@ public sealed class NativeIpcProtocolTests
         Assert.Equal(1u << 0, (uint)NativeFeatureFlags.ForceFlipModel);
         Assert.Equal(1u << 1, (uint)NativeFeatureFlags.AllowTearing);
         Assert.Equal(1u << 2, (uint)NativeFeatureFlags.EnableOverlay);
+        Assert.Equal(1u << 3, (uint)NativeFeatureFlags.FrameGenX2);
         Assert.Equal(1u << 5, (uint)NativeFeatureFlags.OverlayStartHidden);
         Assert.Equal(1u << 6, (uint)NativeFeatureFlags.OverlayGraphMode);
+        Assert.Equal(1u << 7, (uint)NativeFeatureFlags.SpatialSharpen);
     }
 }

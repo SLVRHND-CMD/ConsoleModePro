@@ -1,6 +1,8 @@
 #include "dxgi_hook.h"
 #include "hook_runtime.h"
 #include "overlay_renderer.h"
+#include "swapchain_processor.h"
+#include "consolemode/frame_gen_policy.h"
 #include "consolemode/swapchain_policy.h"
 
 #include <windows.h>
@@ -8,6 +10,7 @@
 #include <d3d12.h>
 #include <dxgi1_5.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -51,6 +54,20 @@ std::unordered_map<IDXGISwapChain*, SwapChainTrackInfo> g_tracked_swapchains;
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_in_internal_create{false};
 std::atomic<uint32_t> g_detected_api{static_cast<uint32_t>(ipc::GraphicsApi::Unknown)};
+std::atomic<int64_t> g_last_present_exit_ns{0};
+std::atomic<int64_t> g_last_real_present_ns{0};
+
+int64_t QueryTimeNs() {
+    static const int64_t kFreq = []() -> int64_t {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f.QuadPart > 0 ? f.QuadPart : 10'000'000LL;
+    }();
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return (now.QuadPart * 1'000'000'000LL) / kFreq;
+}
 
 bool IsFlipCompatibleFormat(DXGI_FORMAT fmt, bool& out_is_srgb) {
     out_is_srgb = false;
@@ -98,6 +115,7 @@ void TryRegisterD3D12QueueIfPresent(IUnknown* maybe_queue) {
             ID3D12Device* dev = nullptr;
             if (SUCCEEDED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
                 overlay::RegisterD3D12CommandQueue(dev, queue);
+                swapchain_processor::RegisterD3D12CommandQueue(dev, queue);
                 dev->Release();
             }
         }
@@ -194,6 +212,7 @@ ipc::GraphicsApi DetectSwapChainApi(IDXGISwapChain* swap_chain) {
 struct DxgiOverlayContext {
     IDXGISwapChain* swap_chain = nullptr;
     ipc::GraphicsApi api = ipc::GraphicsApi::Unknown;
+    bool poll_input = true;
 };
 
 void DxgiOverlayCallback(
@@ -207,23 +226,54 @@ void DxgiOverlayCallback(
         out_config_changed = false;
         return;
     }
-    overlay::RenderFrame(ctx->swap_chain, ctx->api, telemetry, active_flags, state, out_config_changed);
+    overlay::RenderFrame(
+        ctx->swap_chain,
+        ctx->api,
+        telemetry,
+        active_flags,
+        state,
+        out_config_changed,
+        ctx->poll_input);
 }
 
-void OnPresentBoundary(IDXGISwapChain* swap_chain, int depth_before) {
-    ipc::GraphicsApi api = static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed));
-    if (api == ipc::GraphicsApi::Unknown) {
-        api = DetectSwapChainApi(swap_chain);
-        if (api != ipc::GraphicsApi::Unknown) {
-            g_detected_api.store(static_cast<uint32_t>(api), std::memory_order_relaxed);
+UINT ComputePresentFlagsForSync(IDXGISwapChain* self, UINT sync_interval, UINT raw_flags, bool has_allow_tearing) {
+    UINT out_flags = raw_flags;
+    if (sync_interval != 0u) {
+        out_flags &= ~policy::kDxgiPresentAllowTearing;
+        return out_flags;
+    }
+
+    if (has_allow_tearing &&
+        self != nullptr &&
+        hook_runtime::WantAllowTearing() &&
+        (out_flags & (policy::kDxgiPresentTest | policy::kDxgiPresentAllowTearing)) == 0u) {
+        BOOL is_fullscreen = FALSE;
+        self->GetFullscreenState(&is_fullscreen, nullptr);
+        if (policy::ShouldInjectPresentTearing(
+                sync_interval,
+                out_flags,
+                has_allow_tearing,
+                is_fullscreen != FALSE,
+                true)) {
+            out_flags |= DXGI_PRESENT_ALLOW_TEARING;
         }
     }
 
-    DxgiOverlayContext cb_ctx{swap_chain, api};
-    hook_runtime::ProcessPresentBoundary(api, depth_before, &DxgiOverlayCallback, &cb_ctx);
+    return out_flags;
 }
 
-void PreparePresentWaitAndFlags(IDXGISwapChain* self, UINT sync_interval, UINT& in_out_flags, int depth_before) {
+template <typename PresentCallerFn>
+HRESULT ExecuteDxgiPresentPipeline(
+    IDXGISwapChain* self,
+    UINT sync_interval,
+    UINT flags,
+    int depth_before,
+    PresentCallerFn&& call_original_present) {
+    const bool is_present_test = (flags & policy::kDxgiPresentTest) != 0u;
+    if (is_present_test || depth_before > 0) {
+        return call_original_present(sync_interval, flags);
+    }
+
     HANDLE owned_waitable = nullptr;
     bool has_allow_tearing = false;
     {
@@ -237,30 +287,121 @@ void PreparePresentWaitAndFlags(IDXGISwapChain* self, UINT sync_interval, UINT& 
         }
     }
 
-    if (depth_before == 0 &&
-        owned_waitable != nullptr &&
+    if (owned_waitable != nullptr &&
         hook_runtime::CurrentPacingMode() == ipc::PacingMode::WaitableSwapChain) {
         WaitForSingleObjectEx(owned_waitable, 50, FALSE);
     }
 
-    OnPresentBoundary(self, depth_before);
+    const int64_t entry_ns = QueryTimeNs();
+    const int64_t prev_exit_ns = g_last_present_exit_ns.load(std::memory_order_relaxed);
+    const int64_t game_work_ns = prev_exit_ns > 0 ? std::max<int64_t>(0, entry_ns - prev_exit_ns) : 0;
+    const int64_t prev_real_ns = g_last_real_present_ns.exchange(entry_ns, std::memory_order_relaxed);
+    const int64_t measured_real_interval_ns = prev_real_ns > 0 ? std::max<int64_t>(0, entry_ns - prev_real_ns) : 0;
 
-    if (has_allow_tearing &&
-        self != nullptr &&
-        sync_interval == 0u &&
-        hook_runtime::WantAllowTearing() &&
-        (in_out_flags & (policy::kDxgiPresentTest | policy::kDxgiPresentAllowTearing)) == 0u) {
-        BOOL is_fullscreen = FALSE;
-        self->GetFullscreenState(&is_fullscreen, nullptr);
-        if (policy::ShouldInjectPresentTearing(
-                sync_interval,
-                in_out_flags,
-                has_allow_tearing,
-                is_fullscreen != FALSE,
-                true)) {
-            in_out_flags |= DXGI_PRESENT_ALLOW_TEARING;
+    ipc::GraphicsApi api = static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed));
+    if (api == ipc::GraphicsApi::Unknown) {
+        api = DetectSwapChainApi(self);
+        if (api != ipc::GraphicsApi::Unknown) {
+            g_detected_api.store(static_cast<uint32_t>(api), std::memory_order_relaxed);
         }
     }
+
+    hook_runtime::PresentBoundaryState boundary = hook_runtime::BeginPresentBoundary(api, depth_before);
+    if (!boundary.should_process) {
+        const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
+        const HRESULT hr = call_original_present(sync_interval, final_flags);
+        g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
+        return hr;
+    }
+
+    const uint32_t fg_flag = boundary.fg_x2_enabled ? ipc::FlagFrameGenX2 : 0u;
+    const uint32_t cas_flag = boundary.cas_enabled ? ipc::FlagSpatialSharpen : 0u;
+    const bool fg_want = policy::ShouldRunFrameGen2x(api, fg_flag, is_present_test, depth_before);
+    const bool cas_want = policy::ShouldRunSpatialSharpen(
+        api,
+        cas_flag,
+        boundary.sharpness_percent,
+        is_present_test,
+        depth_before);
+
+    if (fg_want) {
+        const swapchain_processor::MidFrameResult mid_res =
+            swapchain_processor::PrepareFrameGenMidFrame(self, api, cas_want, boundary.sharpness_percent);
+
+        if (mid_res == swapchain_processor::MidFrameResult::Generated) {
+            const uint32_t pp_flags = ipc::PostProcessFg2xActive |
+                                      (cas_want ? ipc::PostProcessCasActive : 0u);
+            const uint32_t presented_fps_x100 = policy::ComputePresentedFpsX100(boundary.telemetry.avg_fps_x100, true);
+            boundary.telemetry.post_process_state_flags = pp_flags;
+            boundary.telemetry.presented_fps_x100 = presented_fps_x100;
+
+            DxgiOverlayContext mid_ctx{ self, api, false };
+            hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &mid_ctx, false);
+
+            const UINT mid_flags = ComputePresentFlagsForSync(self, 0u, flags, has_allow_tearing);
+            const HRESULT mid_hr = call_original_present(0u, mid_flags);
+            if (FAILED(mid_hr)) {
+                swapchain_processor::InvalidateHistory();
+                hook_runtime::FinishPresentBoundary(api, boundary.telemetry, boundary.telemetry.avg_fps_x100, 0u, ipc::PostProcessNone);
+                g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
+                return mid_hr;
+            }
+
+            const int64_t wait_ns = policy::ComputeMidFrameWaitNs(
+                boundary.target_interval_ns,
+                measured_real_interval_ns,
+                game_work_ns);
+            hook_runtime::PrecisionWaitNs(wait_ns);
+
+            swapchain_processor::PresentFrameGenRealFrame(self, api, cas_want, boundary.sharpness_percent);
+
+            DxgiOverlayContext real_ctx{ self, api, true };
+            hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &real_ctx, true);
+            hook_runtime::FinishPresentBoundary(api, boundary.telemetry, presented_fps_x100, 1u, pp_flags);
+
+            const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
+            const HRESULT real_hr = call_original_present(sync_interval, final_flags);
+            g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
+            return real_hr;
+        }
+
+        const bool priming = (mid_res == swapchain_processor::MidFrameResult::Priming);
+        const uint32_t pp_flags = priming
+            ? (ipc::PostProcessFg2xActive | (cas_want ? ipc::PostProcessCasActive : 0u))
+            : ipc::PostProcessUnsupported;
+        const uint32_t presented_fps_x100 = policy::ComputePresentedFpsX100(boundary.telemetry.avg_fps_x100, priming);
+        boundary.telemetry.post_process_state_flags = pp_flags;
+        boundary.telemetry.presented_fps_x100 = presented_fps_x100;
+
+        DxgiOverlayContext cb_ctx{ self, api, true };
+        hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &cb_ctx, true);
+        hook_runtime::FinishPresentBoundary(api, boundary.telemetry, presented_fps_x100, 0u, pp_flags);
+
+        const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
+        const HRESULT hr = call_original_present(sync_interval, final_flags);
+        g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
+        return hr;
+    }
+
+    swapchain_processor::InvalidateHistory();
+    uint32_t pp_flags = ipc::PostProcessNone;
+    if (cas_want) {
+        pp_flags = swapchain_processor::ApplyCasOnly(self, api, boundary.sharpness_percent)
+            ? ipc::PostProcessCasActive
+            : ipc::PostProcessUnsupported;
+    }
+
+    boundary.telemetry.post_process_state_flags = pp_flags;
+    boundary.telemetry.presented_fps_x100 = boundary.telemetry.avg_fps_x100;
+
+    DxgiOverlayContext cb_ctx{ self, api, true };
+    hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &cb_ctx, true);
+    hook_runtime::FinishPresentBoundary(api, boundary.telemetry, boundary.telemetry.avg_fps_x100, 0u, pp_flags);
+
+    const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
+    const HRESULT hr = call_original_present(sync_interval, final_flags);
+    g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
+    return hr;
 }
 
 thread_local bool t_in_create_swapchain = false;
@@ -289,6 +430,7 @@ void STDMETHODCALLTYPE HookedExecuteCommandLists(
             ID3D12Device* dev = nullptr;
             if (SUCCEEDED(self->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
                 overlay::RegisterD3D12CommandQueue(dev, self);
+                swapchain_processor::RegisterD3D12CommandQueue(dev, self);
                 dev->Release();
             }
         }
@@ -299,8 +441,14 @@ void STDMETHODCALLTYPE HookedExecuteCommandLists(
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
     hook_runtime::ScopedPresentScope scope;
-    PreparePresentWaitAndFlags(self, sync_interval, flags, scope.DepthBefore());
-    return g_orig_present(self, sync_interval, flags);
+    return ExecuteDxgiPresentPipeline(
+        self,
+        sync_interval,
+        flags,
+        scope.DepthBefore(),
+        [self](UINT si, UINT fl) -> HRESULT {
+            return g_orig_present(self, si, fl);
+        });
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent1(
@@ -309,8 +457,14 @@ HRESULT STDMETHODCALLTYPE HookedPresent1(
     UINT present_flags,
     const DXGI_PRESENT_PARAMETERS* present_parameters) {
     hook_runtime::ScopedPresentScope scope;
-    PreparePresentWaitAndFlags(self, sync_interval, present_flags, scope.DepthBefore());
-    return g_orig_present1(self, sync_interval, present_flags, present_parameters);
+    return ExecuteDxgiPresentPipeline(
+        self,
+        sync_interval,
+        present_flags,
+        scope.DepthBefore(),
+        [self, present_parameters](UINT si, UINT fl) -> HRESULT {
+            return g_orig_present1(self, si, fl, present_parameters);
+        });
 }
 
 HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
@@ -323,6 +477,7 @@ HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
     hook_runtime::ResetPacer();
 
     overlay::OnBeforeResizeBuffers(self);
+    swapchain_processor::OnBeforeResizeBuffers(self);
 
     uint32_t injected_flags = 0;
     {

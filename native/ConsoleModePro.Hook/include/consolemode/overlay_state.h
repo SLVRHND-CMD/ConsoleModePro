@@ -29,13 +29,18 @@ public:
         uint32_t fps_den,
         ipc::PacingMode mode,
         bool overlay_enabled,
-        ipc::OverlayHudMode initial_hud_mode = ipc::OverlayHudMode::Mini);
+        ipc::OverlayHudMode initial_hud_mode = ipc::OverlayHudMode::Mini,
+        bool frame_gen_2x = false,
+        bool spatial_sharpen = false,
+        uint32_t sharpness_percent = 50u);
 
     void ApplyPresetFps(uint32_t fps_num, uint32_t fps_den);
     void AdjustCustomFps(int delta);
     void SetPacingMode(ipc::PacingMode mode);
     void SetHudMode(ipc::OverlayHudMode hud_mode);
     void CycleHudMode();
+    void ToggleFrameGen2x();
+    void ToggleSpatialSharpen();
 
     bool IsOverlayEnabled() const { return overlay_enabled_; }
     bool IsMenuOpen() const { return menu_open_; }
@@ -45,6 +50,10 @@ public:
     int CustomFps() const { return custom_fps_; }
     ipc::PacingMode PacingMode() const { return pacing_mode_; }
     uint32_t OverlayCommandSeq() const { return overlay_command_seq_; }
+    bool FrameGen2xEnabled() const { return frame_gen_2x_; }
+    bool SpatialSharpenEnabled() const { return spatial_sharpen_; }
+    uint32_t SharpnessPercent() const { return sharpness_percent_; }
+    uint32_t OverlayFeatureFlags() const;
 
 private:
     std::array<float, kHistoryCapacity> history_{};
@@ -67,6 +76,9 @@ private:
     ipc::PacingMode pacing_mode_ = ipc::PacingMode::HybridWait;
     ipc::OverlayHudMode hud_mode_ = ipc::OverlayHudMode::Mini;
     uint32_t overlay_command_seq_ = 0;
+    bool frame_gen_2x_ = false;
+    bool spatial_sharpen_ = false;
+    uint32_t sharpness_percent_ = 50u;
 };
 
 } // namespace consolemode

@@ -12,6 +12,7 @@ struct HookConfigSnapshot {
     uint32_t target_fps_den = 1;
     ipc::PacingMode pacing_mode = ipc::PacingMode::HybridWait;
     uint32_t flags = ipc::FlagNone;
+    uint32_t sharpness_percent = 50;
     bool applies_to_this_process = false;
 };
 
@@ -33,14 +34,18 @@ public:
         uint64_t frame_count,
         uint64_t last_frametime_us,
         uint32_t avg_fps_x100,
-        uint32_t active_flags);
+        uint32_t active_flags,
+        uint32_t presented_fps_x100 = 0,
+        uint32_t generated_frame_count = 0,
+        uint32_t post_process_state_flags = 0);
     void WriteOverlayOverride(
         uint32_t seq,
         uint32_t fps_num,
         uint32_t fps_den,
         ipc::PacingMode mode,
         ipc::OverlayHudMode hud_mode,
-        bool visible);
+        bool visible,
+        uint32_t overlay_feature_flags = 0);
 
 private:
     HANDLE mapping_handle_ = nullptr;

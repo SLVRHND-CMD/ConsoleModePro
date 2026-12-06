@@ -7,7 +7,8 @@ public sealed record OverlayOverrideSnapshot(
     RationalFps TargetFps,
     NativePacingMode PacingMode,
     NativeOverlayHudMode HudMode,
-    bool MenuVisible);
+    bool MenuVisible,
+    NativeFeatureFlags OverlayFeatureFlags = NativeFeatureFlags.None);
 
 public sealed record NativeEngineStatus(
     bool HookDllPresent,
@@ -19,7 +20,10 @@ public sealed record NativeEngineStatus(
     double LastFrameTimeMs,
     bool IsReceivingTelemetry,
     NativeFeatureFlags ActiveFlags = NativeFeatureFlags.None,
-    OverlayOverrideSnapshot? LatestOverlayOverride = null);
+    OverlayOverrideSnapshot? LatestOverlayOverride = null,
+    double PresentedFps = 0,
+    uint GeneratedFrameCount = 0,
+    NativePostProcessStateFlags PostProcessState = NativePostProcessStateFlags.None);
 
 public sealed record NativeAttachResult(
     bool Succeeded,
@@ -34,10 +38,12 @@ public interface INativeEngineService : IDisposable
         string exeName,
         RationalFps targetFps,
         NativePacingMode pacingMode,
-        NativeFeatureFlags flags);
+        NativeFeatureFlags flags,
+        uint sharpnessPercent = 50);
     bool UpdateActiveConfig(
         RationalFps targetFps,
         NativePacingMode pacingMode,
-        NativeFeatureFlags flags);
+        NativeFeatureFlags flags,
+        uint sharpnessPercent = 50);
     void ClearActiveConfig();
 }

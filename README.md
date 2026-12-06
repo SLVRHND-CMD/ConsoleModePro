@@ -38,8 +38,9 @@
 - **M2B — Hardware VRR Driver Control (`ConsoleModePro.Drivers.x64.dll`):** Direct NVIDIA G-Sync (NVAPI) and AMD FreeSync (ADLX v2.0) driver interrogation and crash-safe state toggling/restoration.
 - **M2C — Vulkan & OpenGL Hook Support:** Non-intrusive late-load hooks for `vulkan-1.dll` (+ direct ICD driver entrypoints) and `opengl32.dll` (`wglSwapBuffers` / `wglDeleteContext`), plus `PresentArbiter` protection against DXGI-interop double-pacing.
 - **M3A — FSR 4 & Upscaler Boost Manager (Optional):** Anti-cheat-aware deployment, `.cmpro.orig` backup, and SHA-256 one-click restore for user-supplied **OptiScaler** (`dxgi.dll`) and **RX 6000 FSR 4 shader overrides** (`amd_fidelityfx_upscaler_dx12.dll`).
+- **M3B — Built-In 2× Smooth Frames & Image Sharpening:** Zero-external-dependency native MIT compute/pixel post-processing inside `ConsoleModePro.Hook.x64.dll` (DX11 & DX12 Contrast-Adaptive Sharpening + universal swapchain 2× frame interpolation).
 
-See [spec.md](./spec.md) for the full roadmap (including M3 built-in swapchain Frame Generation & M4 Console-Grade Dynamic Automation).
+See [spec.md](./spec.md) for the full roadmap (including M4 Console-Grade Dynamic Automation).
 
 ---
 
@@ -59,10 +60,19 @@ Every push to `main` builds a self-contained Windows bundle on GitHub Actions (n
 
 ## In-Game Overlay Controls & Customization
 
-- **Quick Access Menu (`Alt + Insert` or `Guide + A` / `LB + RB + View`)**: Adjust target FPS lock, swap pacing modes, or click **Hide Overlay (Alt+O)** directly inside your game.
+- **Quick Access Menu (`Alt + Insert` or `Guide + A` / `LB + RB + View`)**: Adjust target FPS lock, swap pacing modes, toggle **2× Smooth Frames** / **Sharpening**, or click **Hide Overlay (Alt+O)** directly inside your game.
 - **Instant Show / Hide Hotkey (`Alt + O`)**: Toggles the in-game FPS bar on or off at any time without opening the menu.
 - **Starting Bar Style (Per Game)**: Choose **Compact Bar**, **Live Frame-Time Graph**, or **Hidden (Press Alt+O to show)** under **Display & Smoothness**.
 - **Global Off Switch**: Uncheck **Enable in-game overlay for all games** under **App Settings** to disable the overlay completely across all games.
+
+---
+
+## Built-In Smooth Frames & Sharpening (DX11 / DX12)
+
+Under **Built-In Smooth Frames & Sharpening**, every DX11 or DX12 game can optionally enable:
+
+- **2× Smooth Frames:** Doubles perceived fluidity (e.g. `40 → 80 FPS` or `60 → 120 FPS`) directly inside the game's swapchain using native MIT motion-compensated interpolation (`F_mid`) with static-HUD preservation and zero game-folder modifications.
+- **Crisp Image Sharpening:** Adaptive Contrast-Adaptive Sharpening (`0% – 100%`) to restore crispness with negligible GPU cost.
 
 ---
 

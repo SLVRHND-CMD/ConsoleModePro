@@ -114,7 +114,10 @@ void OverlayState::SyncFromHostConfig(
     uint32_t fps_den,
     ipc::PacingMode mode,
     bool overlay_enabled,
-    ipc::OverlayHudMode initial_hud_mode) {
+    ipc::OverlayHudMode initial_hud_mode,
+    bool frame_gen_2x,
+    bool spatial_sharpen,
+    uint32_t sharpness_percent) {
     if (host_seq == last_host_seq_) {
         return;
     }
@@ -125,6 +128,9 @@ void OverlayState::SyncFromHostConfig(
     target_fps_den_ = (fps_den == 0u) ? 1u : fps_den;
     pacing_mode_ = mode;
     overlay_enabled_ = overlay_enabled;
+    frame_gen_2x_ = frame_gen_2x;
+    spatial_sharpen_ = spatial_sharpen;
+    sharpness_percent_ = std::min(sharpness_percent, 100u);
 
     if (fps_num > 0u) {
         const double effective = static_cast<double>(fps_num) / static_cast<double>(target_fps_den_);
@@ -192,6 +198,27 @@ void OverlayState::CycleHudMode() {
             SetHudMode(ipc::OverlayHudMode::Mini);
             break;
     }
+}
+
+void OverlayState::ToggleFrameGen2x() {
+    frame_gen_2x_ = !frame_gen_2x_;
+    ++overlay_command_seq_;
+}
+
+void OverlayState::ToggleSpatialSharpen() {
+    spatial_sharpen_ = !spatial_sharpen_;
+    ++overlay_command_seq_;
+}
+
+uint32_t OverlayState::OverlayFeatureFlags() const {
+    uint32_t flags = ipc::FlagNone;
+    if (frame_gen_2x_) {
+        flags |= ipc::FlagFrameGenX2;
+    }
+    if (spatial_sharpen_) {
+        flags |= ipc::FlagSpatialSharpen;
+    }
+    return flags;
 }
 
 } // namespace consolemode

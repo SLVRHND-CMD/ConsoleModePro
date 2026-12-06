@@ -967,7 +967,17 @@ void DrawOverlayUi(
             ImGuiWindowFlags_NoInputs;
 
         if (ImGui::Begin("##ConsoleModeHud", nullptr, kHudFlags)) {
-            if (state.TargetFpsNum() > 0) {
+            const bool fg2x_active = (telemetry.post_process_state_flags & ipc::PostProcessFg2xActive) != 0u &&
+                                     telemetry.presented_fps_x100 > 0u;
+            const float presented_fps = static_cast<float>(telemetry.presented_fps_x100) / 100.0f;
+
+            if (fg2x_active) {
+                ImGui::Text("ConsoleMode Pro | %s | %.1f -> %.1f FPS (2x) | %.2f ms",
+                    ApiDisplayName(api),
+                    live_fps,
+                    presented_fps,
+                    live_ms);
+            } else if (state.TargetFpsNum() > 0) {
                 const double target_eff = static_cast<double>(state.TargetFpsNum()) /
                                           static_cast<double>(state.TargetFpsDen());
                 ImGui::Text("ConsoleMode Pro | %s | %.1f FPS (Cap %.1f) | %.2f ms",
@@ -1067,6 +1077,32 @@ void DrawOverlayUi(
             DrawPacingButton("Low-Latency", ipc::PacingMode::WaitableSwapChain, state, out_config_changed);
             ImGui::SameLine();
             DrawPacingButton("Max Smooth", ipc::PacingMode::BusyWait, state, out_config_changed);
+
+            ImGui::Separator();
+            ImGui::TextUnformatted("Built-In Boost (DX11 / DX12)");
+            const bool fg_on = state.FrameGen2xEnabled();
+            if (fg_on) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.73f, 0.51f, 0.90f));
+            }
+            if (ImGui::Button(fg_on ? "2x Smooth Frames: ON" : "2x Smooth Frames: OFF")) {
+                state.ToggleFrameGen2x();
+                out_config_changed = true;
+            }
+            if (fg_on) {
+                ImGui::PopStyleColor();
+            }
+            ImGui::SameLine();
+            const bool cas_on = state.SpatialSharpenEnabled();
+            if (cas_on) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.23f, 0.51f, 0.96f, 1.00f));
+            }
+            if (ImGui::Button(cas_on ? "Sharpening: ON" : "Sharpening: OFF")) {
+                state.ToggleSpatialSharpen();
+                out_config_changed = true;
+            }
+            if (cas_on) {
+                ImGui::PopStyleColor();
+            }
 
             ImGui::Separator();
             ImGui::TextUnformatted("Performance Bar");
@@ -1410,7 +1446,8 @@ void RenderFrame(
     const PacerTelemetry& telemetry,
     uint32_t active_flags,
     OverlayState& state,
-    bool& out_config_changed) {
+    bool& out_config_changed,
+    bool poll_input) {
     out_config_changed = false;
     if (swap_chain == nullptr || !state.IsOverlayEnabled()) {
         g_menu_open_atomic.store(false, std::memory_order_relaxed);
@@ -1418,8 +1455,15 @@ void RenderFrame(
     }
 
     bool menu_open = false;
-    if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
-        return;
+    if (poll_input) {
+        if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
+            return;
+        }
+    } else {
+        menu_open = state.IsMenuOpen();
+        if (!menu_open && state.HudMode() == ipc::OverlayHudMode::Hidden) {
+            return;
+        }
     }
 
     std::lock_guard<std::mutex> lock(g_overlay_mutex);

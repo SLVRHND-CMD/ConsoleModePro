@@ -45,6 +45,9 @@ public sealed class GameProfile
     public bool EnableOptiScaler { get; set; } = false;
     public Fsr4OverrideVariant Fsr4OverrideVariant { get; set; } = Fsr4OverrideVariant.None;
     public string CustomFsr4DllPath { get; set; } = string.Empty;
+    public bool EnableFrameGen2x { get; set; } = false;
+    public bool EnableImageSharpening { get; set; } = false;
+    public int SharpeningStrengthPercent { get; set; } = 50;
 
     public GameProfile Clone() => new()
     {
@@ -63,6 +66,9 @@ public sealed class GameProfile
         AutoApply = AutoApply,
         EnableOptiScaler = EnableOptiScaler,
         Fsr4OverrideVariant = Fsr4OverrideVariant,
-        CustomFsr4DllPath = CustomFsr4DllPath
+        CustomFsr4DllPath = CustomFsr4DllPath,
+        EnableFrameGen2x = EnableFrameGen2x,
+        EnableImageSharpening = EnableImageSharpening,
+        SharpeningStrengthPercent = SharpeningStrengthPercent
     };
 }

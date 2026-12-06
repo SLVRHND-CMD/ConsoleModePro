@@ -350,6 +350,57 @@
                         </StackPanel>
                     </Border>
 
+                    <!-- Built-In Smooth Frames & Sharpening Card (Milestone 3B) -->
+                    <Border Background="{StaticResource BgCardBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="16"
+                            Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="Built-In Smooth Frames &amp; Sharpening"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       Margin="0,0,0,6" />
+                            <TextBlock Text="Built right into ConsoleMode Pro (DX11 &amp; DX12) — no game files modified. Works best with a 30, 40, or 60 FPS cap."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,8" />
+
+                            <CheckBox x:Name="EnableFrameGen2xCheck"
+                                      Content="2× Smooth Frames — doubles perceived FPS (e.g. 40 → 80 FPS)"
+                                      Foreground="{StaticResource TextPrimaryBrush}"
+                                      Margin="0,0,0,6"
+                                      Click="ProfileOptionChanged" />
+                            <CheckBox x:Name="EnableSharpeningCheck"
+                                      Content="Crisp Image Sharpening — clearer textures with almost zero FPS cost"
+                                      Foreground="{StaticResource TextPrimaryBrush}"
+                                      Margin="0,0,0,8"
+                                      Click="ProfileOptionChanged" />
+
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="Sharpness:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,10,0" />
+                                <Slider x:Name="SharpeningSlider"
+                                        Width="220"
+                                        Minimum="0"
+                                        Maximum="100"
+                                        Value="50"
+                                        TickFrequency="5"
+                                        IsSnapToTickEnabled="True"
+                                        VerticalAlignment="Center"
+                                        ValueChanged="SharpeningSlider_ValueChanged" />
+                                <TextBlock x:Name="SharpeningValueText"
+                                           Text="50%"
+                                           VerticalAlignment="Center"
+                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                           FontWeight="SemiBold"
+                                           Margin="10,0,0,0" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
                     <!-- FSR 4 & Upscaler Boost Card -->
                     <Border Background="{StaticResource BgCardBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"

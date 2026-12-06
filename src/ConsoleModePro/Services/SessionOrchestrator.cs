@@ -168,7 +168,8 @@ public sealed class SessionOrchestrator : IDisposable
                 exeName,
                 rationalFps,
                 profile.PacingMode,
-                flags);
+                flags,
+                (uint)Math.Clamp(profile.SharpeningStrengthPercent, 0, 100));
 
             if (!attachResult.Succeeded)
             {
@@ -377,7 +378,11 @@ public sealed class SessionOrchestrator : IDisposable
             GlobalSettings global = _configStore.LoadConfig().Global;
             NativeFeatureFlags flags = BuildFeatureFlags(updatedProfile, global);
 
-            if (!_nativeEngine.UpdateActiveConfig(rationalFps, updatedProfile.PacingMode, flags))
+            if (!_nativeEngine.UpdateActiveConfig(
+                    rationalFps,
+                    updatedProfile.PacingMode,
+                    flags,
+                    (uint)Math.Clamp(updatedProfile.SharpeningStrengthPercent, 0, 100)))
             {
                 return false;
             }
@@ -431,6 +436,8 @@ public sealed class SessionOrchestrator : IDisposable
 
             _lastProcessedOverlaySeq = over.CommandSequence;
             _activeProfile.PacingMode = over.PacingMode;
+            _activeProfile.EnableFrameGen2x = over.OverlayFeatureFlags.HasFlag(NativeFeatureFlags.FrameGenX2);
+            _activeProfile.EnableImageSharpening = over.OverlayFeatureFlags.HasFlag(NativeFeatureFlags.SpatialSharpen);
 
             string fpsLabel;
             if (over.TargetFps.IsUncapped)
@@ -488,7 +495,11 @@ public sealed class SessionOrchestrator : IDisposable
                 targetHz);
 
             NativeFeatureFlags flags = BuildFeatureFlags(_activeProfile, global);
-            return _nativeEngine.UpdateActiveConfig(rationalFps, _activeProfile.PacingMode, flags);
+            return _nativeEngine.UpdateActiveConfig(
+                rationalFps,
+                _activeProfile.PacingMode,
+                flags,
+                (uint)Math.Clamp(_activeProfile.SharpeningStrengthPercent, 0, 100));
         }
     }
 
@@ -503,6 +514,16 @@ public sealed class SessionOrchestrator : IDisposable
         if (profile.AllowTearing)
         {
             flags |= NativeFeatureFlags.AllowTearing;
+        }
+
+        if (profile.EnableFrameGen2x)
+        {
+            flags |= NativeFeatureFlags.FrameGenX2;
+        }
+
+        if (profile.EnableImageSharpening && profile.SharpeningStrengthPercent > 0)
+        {
+            flags |= NativeFeatureFlags.SpatialSharpen;
         }
 
         if (global.EnableInGameOverlay && profile.EnableOverlay)

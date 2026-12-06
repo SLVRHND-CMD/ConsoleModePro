@@ -49,7 +49,8 @@ void RenderFrame(
     const PacerTelemetry& telemetry,
     uint32_t active_flags,
     OverlayState& state,
-    bool& out_config_changed);
+    bool& out_config_changed,
+    bool poll_input = true);
 
 void OnOpenGLContextDeleting(HGLRC hglrc);
 void RenderOpenGLFrame(

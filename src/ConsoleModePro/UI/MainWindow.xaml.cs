@@ -406,12 +406,23 @@ public partial class MainWindow : Window
             : (Brush)FindResource("AccentBrush");
 
         string featureLabel = string.Empty;
-        if (status.IsReceivingTelemetry && status.ActiveFlags != NativeFeatureFlags.None)
+        if (status.IsReceivingTelemetry &&
+            (status.ActiveFlags != NativeFeatureFlags.None || status.PostProcessState != NativePostProcessStateFlags.None))
         {
             List<string> active = [];
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Smooth Flip");
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Low-Lag VRR");
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.EnableOverlay)) active.Add("Overlay");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.FrameGenX2) ||
+                status.PostProcessState.HasFlag(NativePostProcessStateFlags.FrameGen2xActive))
+            {
+                active.Add("2× Smooth");
+            }
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.SpatialSharpen) ||
+                status.PostProcessState.HasFlag(NativePostProcessStateFlags.CasActive))
+            {
+                active.Add("CAS");
+            }
             if (active.Count > 0)
             {
                 featureLabel = $" • {string.Join(" + ", active)}";
@@ -435,9 +446,19 @@ public partial class MainWindow : Window
             ? $"Connected ({status.DetectedApi}){featureLabel}"
             : "Ready — waiting for a game to start";
 
-        EngineTelemetryText.Text = status.IsReceivingTelemetry
-            ? $"Live FPS: {status.LiveFps:0.0} ({status.LastFrameTimeMs:0.00} ms)"
-            : "Live FPS: Idle";
+        if (!status.IsReceivingTelemetry)
+        {
+            EngineTelemetryText.Text = "Live FPS: Idle";
+        }
+        else if (status.PostProcessState.HasFlag(NativePostProcessStateFlags.FrameGen2xActive) &&
+                 status.PresentedFps > status.LiveFps + 1.0)
+        {
+            EngineTelemetryText.Text = $"Live FPS: {status.LiveFps:0.0} → {status.PresentedFps:0.0} (2×)";
+        }
+        else
+        {
+            EngineTelemetryText.Text = $"Live FPS: {status.LiveFps:0.0} ({status.LastFrameTimeMs:0.00} ms)";
+        }
     }
 
     private void LoadGlobalSettingsUi()
@@ -506,6 +527,11 @@ public partial class MainWindow : Window
         EnableOverlayCheck.IsChecked = profile.EnableOverlay;
         AutoApplyCheck.IsChecked = profile.AutoApply;
         EnableOptiScalerCheck.IsChecked = profile.EnableOptiScaler;
+        EnableFrameGen2xCheck.IsChecked = profile.EnableFrameGen2x;
+        EnableSharpeningCheck.IsChecked = profile.EnableImageSharpening;
+        int sharpPct = Math.Clamp(profile.SharpeningStrengthPercent, 0, 100);
+        SharpeningSlider.Value = sharpPct;
+        SharpeningValueText.Text = $"{sharpPct}%";
         Fsr4OverrideCombo.SelectedIndex = Math.Clamp((int)profile.Fsr4OverrideVariant, 0, 5);
         CustomFsr4TextBox.Text = profile.CustomFsr4DllPath;
         CustomFsr4Panel.Visibility = profile.Fsr4OverrideVariant == Fsr4OverrideVariant.CustomFile
@@ -572,6 +598,21 @@ public partial class MainWindow : Window
     private void PacingModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => SaveEditorToSelectedProfile();
     private void CustomFpsTextBox_LostFocus(object sender, RoutedEventArgs e) => SaveEditorToSelectedProfile();
 
+    private void SharpeningSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (SharpeningValueText is null)
+        {
+            return;
+        }
+
+        int pct = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
+        SharpeningValueText.Text = $"{pct}%";
+        if (!_suppressUiEvents)
+        {
+            SaveEditorToSelectedProfile();
+        }
+    }
+
     private void SaveEditorToSelectedProfile()
     {
         if (_suppressUiEvents)
@@ -618,6 +659,9 @@ public partial class MainWindow : Window
         profile.AllowTearing = AllowTearingCheck.IsChecked == true;
         profile.EnableOverlay = EnableOverlayCheck.IsChecked == true;
         profile.AutoApply = AutoApplyCheck.IsChecked == true;
+        profile.EnableFrameGen2x = EnableFrameGen2xCheck.IsChecked == true;
+        profile.EnableImageSharpening = EnableSharpeningCheck.IsChecked == true;
+        profile.SharpeningStrengthPercent = Math.Clamp((int)Math.Round(SharpeningSlider.Value), 0, 100);
         profile.EnableOptiScaler = EnableOptiScalerCheck.IsChecked == true;
         if (Fsr4OverrideCombo.SelectedIndex >= 0)
         {

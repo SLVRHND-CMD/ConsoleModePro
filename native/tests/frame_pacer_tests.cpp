@@ -1,3 +1,4 @@
+#include "consolemode/frame_gen_policy.h"
 #include "consolemode/frame_pacer.h"
 #include "consolemode/ipc_protocol.h"
 #include "consolemode/overlay_state.h"
@@ -396,6 +397,75 @@ void TestOverlayHudToggleAndInitialMode() {
     Expect(s.HudMode() == ipc::OverlayHudMode::Mini, "Changing initial HUD mode from host applies Mini");
 }
 
+void TestFrameGenPolicyAndScheduler() {
+    using namespace consolemode::ipc;
+    using namespace consolemode::policy;
+
+    // 1. Format classification & eligibility
+    Expect(ClassifyDxgiFormat(28u) == BackbufferFormatClass::Rgba8Unorm, "RGBA8 UNORM supported");
+    Expect(ClassifyDxgiFormat(29u) == BackbufferFormatClass::Rgba8Srgb, "RGBA8 sRGB supported");
+    Expect(ClassifyDxgiFormat(87u) == BackbufferFormatClass::Bgra8Unorm, "BGRA8 UNORM supported");
+    Expect(ClassifyDxgiFormat(91u) == BackbufferFormatClass::Bgra8Srgb, "BGRA8 sRGB supported");
+    Expect(ClassifyDxgiFormat(24u) == BackbufferFormatClass::Rgb10A2Unorm, "RGB10A2 supported");
+    Expect(ClassifyDxgiFormat(10u) == BackbufferFormatClass::Rgba16Float, "RGBA16F supported");
+    Expect(ClassifyDxgiFormat(999u) == BackbufferFormatClass::Unsupported, "Unknown format rejected");
+
+    Expect(IsBackbufferEligibleForPostProcess(28u, 1920u, 1080u, 1u), "1080p 1x RGBA8 eligible");
+    Expect(!IsBackbufferEligibleForPostProcess(28u, 1920u, 1080u, 4u), "MSAA 4x rejected");
+    Expect(!IsBackbufferEligibleForPostProcess(28u, 32u, 1080u, 1u), "Tiny backbuffer width rejected");
+    Expect(!IsBackbufferEligibleForPostProcess(999u, 1920u, 1080u, 1u), "Unsupported DXGI format rejected");
+
+    // 2. Post-process gating
+    Expect(ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, false, 0), "FG2x allowed on DX11");
+    Expect(ShouldRunFrameGen2x(GraphicsApi::DirectX12, FlagFrameGenX2, false, 0), "FG2x allowed on DX12");
+    Expect(!ShouldRunFrameGen2x(GraphicsApi::Vulkan, FlagFrameGenX2, false, 0), "FG2x skipped on Vulkan");
+    Expect(!ShouldRunFrameGen2x(GraphicsApi::OpenGL, FlagFrameGenX2, false, 0), "FG2x skipped on OpenGL");
+    Expect(!ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, true, 0), "FG2x skipped on DXGI_PRESENT_TEST");
+    Expect(!ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, false, 1), "FG2x skipped on nested present depth");
+
+    Expect(ShouldRunSpatialSharpen(GraphicsApi::DirectX11, FlagSpatialSharpen, 50u, false, 0), "CAS allowed when sharpness > 0");
+    Expect(!ShouldRunSpatialSharpen(GraphicsApi::DirectX11, FlagSpatialSharpen, 0u, false, 0), "CAS skipped when sharpness == 0");
+    Expect(ClampSharpnessPercent(250u) == 100u, "Sharpness clamped to 100");
+
+    // 3. Midpoint FG wait scheduler
+    Expect(ComputeMidFrameWaitNs(25'000'000LL, 25'000'000LL, 6'000'000LL) == 12'500'000LL, "40 FPS midpoint wait is 12.5ms");
+    Expect(ComputeMidFrameWaitNs(25'000'000LL, 25'000'000LL, 23'000'000LL) < 12'500'000LL, "Heavy game workload trims midpoint wait");
+    Expect(ComputeMidFrameWaitNs(0LL, 20'000'000LL, 0LL) == 10'000'000LL, "Uncapped uses half measured interval");
+    Expect(ComputeMidFrameWaitNs(2'000'000LL, 2'000'000LL, 0LL) == 2'000'000LL, "Clamped at 2ms minimum wait");
+    Expect(ComputeMidFrameWaitNs(80'000'000LL, 80'000'000LL, 0LL) == 25'000'000LL, "Clamped at 25ms maximum wait");
+
+    // 4. Presented FPS math
+    Expect(ComputePresentedFpsX100(4000u, true) == 8000u, "40.00 -> 80.00 FPS with 2x FG");
+    Expect(ComputePresentedFpsX100(4000u, false) == 4000u, "Real FPS preserved when FG inactive");
+}
+
+void TestOverlayPostProcessToggles() {
+    using namespace consolemode;
+
+    OverlayState s;
+    s.SyncFromHostConfig(10, 40, 1, ipc::PacingMode::HybridWait, true, ipc::OverlayHudMode::Mini, true, true, 80u);
+    Expect(s.FrameGen2xEnabled(), "Host sync enables FrameGen2x");
+    Expect(s.SpatialSharpenEnabled(), "Host sync enables SpatialSharpen");
+    Expect(s.SharpnessPercent() == 80u, "Host sync sets sharpness to 80");
+    Expect(s.OverlayFeatureFlags() == (ipc::FlagFrameGenX2 | ipc::FlagSpatialSharpen), "Packs both M3B flags");
+
+    const uint32_t seq0 = s.OverlayCommandSeq();
+    s.ToggleFrameGen2x();
+    Expect(!s.FrameGen2xEnabled(), "ToggleFrameGen2x turns FG2x off");
+    Expect(s.OverlayCommandSeq() == seq0 + 1, "ToggleFrameGen2x increments seq");
+    Expect(s.OverlayFeatureFlags() == ipc::FlagSpatialSharpen, "Only SpatialSharpen remains set");
+
+    s.ToggleSpatialSharpen();
+    Expect(!s.SpatialSharpenEnabled(), "ToggleSpatialSharpen turns CAS off");
+    Expect(s.OverlayFeatureFlags() == ipc::FlagNone, "Both flags cleared");
+
+    // Also applies when overlay UI itself is globally disabled
+    s.SyncFromHostConfig(11, 60, 1, ipc::PacingMode::HybridWait, false, ipc::OverlayHudMode::Hidden, true, false, 65u);
+    Expect(!s.IsOverlayEnabled(), "Overlay remains globally off");
+    Expect(s.FrameGen2xEnabled(), "FrameGen2x still syncs when overlay UI disabled");
+    Expect(s.SharpnessPercent() == 65u, "Sharpness still syncs when overlay UI disabled");
+}
+
 } // namespace
 
 int main() {
@@ -407,6 +477,8 @@ int main() {
     TestVrrController();
     TestPresentArbiter();
     TestOverlayHudToggleAndInitialMode();
+    TestFrameGenPolicyAndScheduler();
+    TestOverlayPostProcessToggles();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";

@@ -38,8 +38,8 @@ public sealed class SessionOrchestratorTests
 
     private sealed class FakeNativeEngine : INativeEngineService
     {
-        public List<(string Exe, RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> AttachCalls { get; } = [];
-        public List<(RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> UpdateCalls { get; } = [];
+        public List<(string Exe, RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags, uint Sharpness)> AttachCalls { get; } = [];
+        public List<(RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags, uint Sharpness)> UpdateCalls { get; } = [];
         public int ClearCalls { get; private set; }
         public bool ShouldFailAttach { get; set; }
 
@@ -47,17 +47,17 @@ public sealed class SessionOrchestratorTests
 
         public NativeEngineStatus GetStatus() => new(true, "ConsoleModePro.Hook.x64.dll", true, 0, NativeGraphicsApi.DirectX12, 40.0, 25.0, false, NativeFeatureFlags.ForceFlipModel);
 
-        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
+        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50)
         {
-            AttachCalls.Add((exeName, targetFps, pacingMode, flags));
+            AttachCalls.Add((exeName, targetFps, pacingMode, flags, sharpnessPercent));
             return ShouldFailAttach
                 ? new NativeAttachResult(false, 0, "Simulated attach failure")
                 : new NativeAttachResult(true, 1234, "Attached");
         }
 
-        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
+        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50)
         {
-            UpdateCalls.Add((targetFps, pacingMode, flags));
+            UpdateCalls.Add((targetFps, pacingMode, flags, sharpnessPercent));
             return true;
         }
 
@@ -432,5 +432,61 @@ public sealed class SessionOrchestratorTests
         Assert.True(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.EnableOverlay));
         Assert.True(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.OverlayStartHidden));
         Assert.False(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.OverlayGraphMode));
+    }
+
+    [Fact]
+    public void BuiltInFrameGen2xAndSharpening_PropagateFlagsSharpness_AndOverlayToggles()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var store = new InMemoryConfigStore();
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
+        var profile = new GameProfile
+        {
+            ExeName = "m3b_game.exe",
+            DisplayName = "M3B Game",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.FixedIntegerRefresh,
+            EnableFrameGen2x = true,
+            EnableImageSharpening = true,
+            SharpeningStrengthPercent = 75
+        };
+
+        Assert.True(orchestrator.ActivateProfile(profile, isManual: true));
+        Assert.Single(engine.AttachCalls);
+        Assert.True(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.FrameGenX2));
+        Assert.True(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.SpatialSharpen));
+        Assert.Equal(75u, engine.AttachCalls[0].Sharpness);
+
+        // Zero sharpness suppresses SpatialSharpen flag cleanly
+        profile.SharpeningStrengthPercent = 0;
+        Assert.True(orchestrator.UpdateActiveProfileIfMatching(profile));
+        Assert.False(engine.UpdateCalls[0].Flags.HasFlag(NativeFeatureFlags.SpatialSharpen));
+        Assert.Equal(0u, engine.UpdateCalls[0].Sharpness);
+
+        // Overlay turning off FrameGenX2 and leaving SpatialSharpen on syncs back to active profile
+        var status = new NativeEngineStatus(
+            true,
+            "ConsoleModePro.Hook.x64.dll",
+            true,
+            1234,
+            NativeGraphicsApi.DirectX11,
+            40.0,
+            25.0,
+            true,
+            NativeFeatureFlags.EnableOverlay | NativeFeatureFlags.SpatialSharpen,
+            new OverlayOverrideSnapshot(
+                CommandSequence: 5,
+                TargetFps: new RationalFps(40, 1),
+                PacingMode: NativePacingMode.HybridWait,
+                HudMode: NativeOverlayHudMode.Mini,
+                MenuVisible: true,
+                OverlayFeatureFlags: NativeFeatureFlags.SpatialSharpen));
+
+        Assert.True(orchestrator.SyncFromOverlayIfChanged(status));
+        Assert.False(orchestrator.ActiveProfile!.EnableFrameGen2x);
+        Assert.True(orchestrator.ActiveProfile.EnableImageSharpening);
     }
 }
