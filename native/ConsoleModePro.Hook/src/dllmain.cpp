@@ -1,7 +1,7 @@
 #include "dxgi_hook.h"
 
-#include <mmsystem.h>
 #include <windows.h>
+#include <timeapi.h>
 
 namespace {
 

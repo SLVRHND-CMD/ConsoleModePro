@@ -214,6 +214,64 @@ public sealed class SessionOrchestrator : IDisposable
         }
     }
 
+    public bool UpdateActiveProfileIfMatching(GameProfile updatedProfile)
+    {
+        if (updatedProfile is null)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_state == SessionState.Idle || _activeProfile is null)
+            {
+                return false;
+            }
+
+            string activeExe = NativeEngineService.NormalizeExeName(_activeProfile.ExeName);
+            string updatedExe = NativeEngineService.NormalizeExeName(updatedProfile.ExeName);
+            if (!string.Equals(activeExe, updatedExe, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            if (updatedProfile.TargetFpsMode == TargetFpsMode.Off)
+            {
+                Deactivate();
+                return true;
+            }
+
+            DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
+            if (!caps.IsModeSupported(updatedProfile.TargetFpsMode, updatedProfile.SyncStrategy))
+            {
+                return false;
+            }
+
+            int? targetHz = caps.GetBestRefreshRateHz(updatedProfile.TargetFpsMode, updatedProfile.SyncStrategy);
+            RationalFps rationalFps = caps.GetTargetRationalFps(
+                updatedProfile.TargetFpsMode,
+                updatedProfile.CustomTargetFps,
+                targetHz);
+
+            NativeFeatureFlags flags = NativeFeatureFlags.None;
+            if (updatedProfile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
+            if (updatedProfile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
+
+            if (!_nativeEngine.UpdateActiveConfig(rationalFps, updatedProfile.PacingMode, flags))
+            {
+                return false;
+            }
+
+            string hzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
+            string fpsLabel = rationalFps.Denominator == 1
+                ? $"{rationalFps.Numerator} FPS"
+                : $"{rationalFps.EffectiveFps:0.00} FPS";
+
+            SetState(_state, updatedProfile.Clone(), $"Active: {updatedProfile.DisplayName} ({fpsLabel} @ {hzLabel})");
+            return true;
+        }
+    }
+
     private void OnWatchedProcessStarted(object? sender, string exeName)
     {
         lock (_sync)

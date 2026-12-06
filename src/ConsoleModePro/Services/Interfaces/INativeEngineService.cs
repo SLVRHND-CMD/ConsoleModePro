@@ -10,7 +10,8 @@ public sealed record NativeEngineStatus(
     NativeGraphicsApi DetectedApi,
     double LiveFps,
     double LastFrameTimeMs,
-    bool IsReceivingTelemetry);
+    bool IsReceivingTelemetry,
+    NativeFeatureFlags ActiveFlags = NativeFeatureFlags.None);
 
 public sealed record NativeAttachResult(
     bool Succeeded,
@@ -23,6 +24,10 @@ public interface INativeEngineService : IDisposable
     NativeEngineStatus GetStatus();
     NativeAttachResult AttachAndConfigure(
         string exeName,
+        RationalFps targetFps,
+        NativePacingMode pacingMode,
+        NativeFeatureFlags flags);
+    bool UpdateActiveConfig(
         RationalFps targetFps,
         NativePacingMode pacingMode,
         NativeFeatureFlags flags);

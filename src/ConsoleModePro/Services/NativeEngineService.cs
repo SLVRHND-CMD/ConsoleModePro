@@ -28,7 +28,7 @@ public sealed class NativeEngineService : INativeEngineService
 
     private readonly IAppLogger _logger;
     private readonly string _hookDllPath;
-    private readonly HashSet<uint> _injectedPids = [];
+    private readonly HashSet<(uint Pid, long StartTimeUtcTicks)> _injectedProcesses = [];
     private readonly object _sync = new();
 
     private MemoryMappedFile? _mmf;
@@ -78,7 +78,8 @@ public sealed class NativeEngineService : INativeEngineService
                     NativeGraphicsApi.Unknown,
                     0,
                     0,
-                    false);
+                    false,
+                    NativeFeatureFlags.None);
             }
 
             _accessor.Read(0, out NativeIpcBlock block);
@@ -96,7 +97,8 @@ public sealed class NativeEngineService : INativeEngineService
                 (NativeGraphicsApi)block.GraphicsApi,
                 block.AvgFpsX100 / 100.0,
                 block.LastFrameTimeUs / 1000.0,
-                receiving);
+                receiving,
+                (NativeFeatureFlags)block.ActiveFlags);
         }
     }
 
@@ -114,40 +116,68 @@ public sealed class NativeEngineService : INativeEngineService
 
         lock (_sync)
         {
+            PruneExitedProcesses();
+
             if (_accessor is null && !TryInitializeIpc())
             {
                 return new NativeAttachResult(false, 0, "Failed to initialize shared-memory IPC.");
             }
 
-            uint? pid = FindRunningProcessId(normalized);
-            if (!pid.HasValue)
+            (uint Pid, long StartTimeUtcTicks)? procIdentity = FindRunningProcessIdentity(normalized);
+            if (!procIdentity.HasValue)
             {
                 return new NativeAttachResult(false, 0, $"Process '{normalized}' is not currently running.");
             }
 
-            WriteIpcConfig(pid.Value, targetFps, pacingMode, flags);
+            (uint pid, long startTicks) = procIdentity.Value;
+            WriteIpcConfig(pid, targetFps, pacingMode, flags);
 
             if (!File.Exists(_hookDllPath))
             {
                 return new NativeAttachResult(
                     false,
-                    pid.Value,
+                    pid,
                     $"Native hook DLL not found at '{_hookDllPath}'. Build ConsoleModePro.Hook first.");
             }
 
-            if (!_injectedPids.Contains(pid.Value))
+            if (!_injectedProcesses.Contains((pid, startTicks)))
             {
-                if (!TryInjectDll(pid.Value, _hookDllPath, out string error))
+                if (!TryInjectDll(pid, _hookDllPath, out string error))
                 {
-                    return new NativeAttachResult(false, pid.Value, error);
+                    return new NativeAttachResult(false, pid, error);
                 }
 
-                _injectedPids.Add(pid.Value);
+                _injectedProcesses.Add((pid, startTicks));
             }
 
             _logger.Info("NativeEngine",
-                $"Attached to '{normalized}' (PID {pid.Value}) -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
-            return new NativeAttachResult(true, pid.Value, $"Hook active on {normalized} (PID {pid.Value}).");
+                $"Attached to '{normalized}' (PID {pid}) -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
+            return new NativeAttachResult(true, pid, $"Hook active on {normalized} (PID {pid}).");
+        }
+    }
+
+    public bool UpdateActiveConfig(
+        RationalFps targetFps,
+        NativePacingMode pacingMode,
+        NativeFeatureFlags flags)
+    {
+        lock (_sync)
+        {
+            if (_accessor is null)
+            {
+                return false;
+            }
+
+            _accessor.Read(0, out NativeIpcBlock block);
+            if (block.TargetPid == 0)
+            {
+                return false;
+            }
+
+            WriteIpcConfig(block.TargetPid, targetFps, pacingMode, flags);
+            _logger.Info("NativeEngine",
+                $"Updated active config for PID {block.TargetPid} -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
+            return true;
         }
     }
 
@@ -161,7 +191,7 @@ public sealed class NativeEngineService : INativeEngineService
             }
 
             WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None);
-            PruneExitedPids();
+            PruneExitedProcesses();
         }
     }
 
@@ -220,19 +250,41 @@ public sealed class NativeEngineService : INativeEngineService
         _accessor.Write(0, ref block);
     }
 
-    private static uint? FindRunningProcessId(string normalizedExe)
+    private static long TryGetStartTimeUtcTicks(Process proc)
+    {
+        try
+        {
+            return proc.StartTime.ToUniversalTime().Ticks;
+        }
+        catch
+        {
+            return 0L;
+        }
+    }
+
+    private static (uint Pid, long StartTimeUtcTicks)? FindRunningProcessIdentity(string normalizedExe)
     {
         string targetNoExt = Path.GetFileNameWithoutExtension(normalizedExe);
+        (uint Pid, long StartTimeUtcTicks)? fallback = null;
+
         try
         {
             foreach (Process proc in Process.GetProcessesByName(targetNoExt))
             {
                 try
                 {
-                    if (!proc.HasExited)
+                    if (proc.HasExited)
                     {
-                        return (uint)proc.Id;
+                        continue;
                     }
+
+                    var identity = ((uint)proc.Id, TryGetStartTimeUtcTicks(proc));
+                    if (proc.MainWindowHandle != 0)
+                    {
+                        return identity;
+                    }
+
+                    fallback ??= identity;
                 }
                 catch
                 {
@@ -249,31 +301,31 @@ public sealed class NativeEngineService : INativeEngineService
             // Ignore enumeration failure
         }
 
-        return null;
+        return fallback;
     }
 
-    private void PruneExitedPids()
+    private void PruneExitedProcesses()
     {
-        List<uint> stale = [];
-        foreach (uint pid in _injectedPids)
+        List<(uint Pid, long StartTimeUtcTicks)> stale = [];
+        foreach ((uint Pid, long StartTimeUtcTicks) entry in _injectedProcesses)
         {
             try
             {
-                using Process proc = Process.GetProcessById((int)pid);
-                if (proc.HasExited)
+                using Process proc = Process.GetProcessById((int)entry.Pid);
+                if (proc.HasExited || TryGetStartTimeUtcTicks(proc) != entry.StartTimeUtcTicks)
                 {
-                    stale.Add(pid);
+                    stale.Add(entry);
                 }
             }
             catch
             {
-                stale.Add(pid);
+                stale.Add(entry);
             }
         }
 
-        foreach (uint pid in stale)
+        foreach ((uint Pid, long StartTimeUtcTicks) entry in stale)
         {
-            _injectedPids.Remove(pid);
+            _injectedProcesses.Remove(entry);
         }
     }
 
@@ -299,8 +351,15 @@ public sealed class NativeEngineService : INativeEngineService
 
         nint remoteMem = 0;
         nint hThread = 0;
+        bool shouldFreeRemoteMem = true;
         try
         {
+            if (IsWow64Process(hProcess, out bool isWow64) && isWow64)
+            {
+                error = $"Target process (PID {pid}) is 32-bit (x86). Milestone 1 supports x64 games only.";
+                return false;
+            }
+
             byte[] pathBytes = Encoding.Unicode.GetBytes(fullDllPath + "\0");
             remoteMem = VirtualAllocEx(hProcess, 0, (nuint)pathBytes.Length, MemCommit | MemReserve, PageReadWrite);
             if (remoteMem == 0)
@@ -330,13 +389,20 @@ public sealed class NativeEngineService : INativeEngineService
                 return false;
             }
 
-            WaitForSingleObject(hThread, 3000);
+            uint waitResult = WaitForSingleObject(hThread, 3000);
+            if (waitResult != WaitObject0)
+            {
+                shouldFreeRemoteMem = false;
+                _logger.Warn("NativeEngine",
+                    $"Remote LoadLibraryW thread for PID {pid} timed out or returned status {waitResult}.");
+            }
+
             return true;
         }
         finally
         {
             if (hThread != 0) CloseHandle(hThread);
-            if (remoteMem != 0) VirtualFreeEx(hProcess, remoteMem, 0, MemRelease);
+            if (remoteMem != 0 && shouldFreeRemoteMem) VirtualFreeEx(hProcess, remoteMem, 0, MemRelease);
             CloseHandle(hProcess);
         }
     }
@@ -363,17 +429,24 @@ public sealed class NativeEngineService : INativeEngineService
     private const uint MemReserve = 0x2000;
     private const uint MemRelease = 0x8000;
     private const uint PageReadWrite = 0x04;
+    private const uint WaitObject0 = 0x00000000;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool IsWow64Process(nint hProcess, [MarshalAs(UnmanagedType.Bool)] out bool wow64Process);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint VirtualAllocEx(nint hProcess, nint lpAddress, nuint dwSize, uint flAllocationType, uint flProtect);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool VirtualFreeEx(nint hProcess, nint lpAddress, nuint dwSize, uint dwFreeType);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool WriteProcessMemory(nint hProcess, nint lpBaseAddress, byte[] lpBuffer, nuint nSize, out nuint lpNumberOfBytesWritten);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -389,5 +462,6 @@ public sealed class NativeEngineService : INativeEngineService
     private static extern uint WaitForSingleObject(nint hHandle, uint dwMilliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseHandle(nint hObject);
 }

@@ -138,8 +138,20 @@ public partial class MainWindow : Window
             ? (Brush)FindResource("SuccessBrush")
             : (Brush)FindResource("AccentBrush");
 
+        string featureLabel = string.Empty;
+        if (status.IsReceivingTelemetry && status.ActiveFlags != NativeFeatureFlags.None)
+        {
+            List<string> active = [];
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Flip Model");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Tearing");
+            if (active.Count > 0)
+            {
+                featureLabel = $" • {string.Join(" + ", active)}";
+            }
+        }
+
         EngineStatusDetail.Text = status.IsReceivingTelemetry
-            ? $"Hook attached (PID {status.HookedPid}) • API: {status.DetectedApi}"
+            ? $"Hook attached (PID {status.HookedPid}) • API: {status.DetectedApi}{featureLabel}"
             : "Hook DLL ready (DX11 / DX12) • Shared-Memory IPC online";
 
         EngineTelemetryText.Text = status.IsReceivingTelemetry
@@ -307,6 +319,7 @@ public partial class MainWindow : Window
 
         _configStore.SaveConfig(_config);
         _orchestrator.SyncWatchedProcesses();
+        _orchestrator.UpdateActiveProfileIfMatching(profile);
 
         int selectedIdx = ProfilesListBox.SelectedIndex;
         ReloadProfilesList(selectedIdx);

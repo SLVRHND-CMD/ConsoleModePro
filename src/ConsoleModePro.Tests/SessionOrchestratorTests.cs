@@ -39,12 +39,13 @@ public sealed class SessionOrchestratorTests
     private sealed class FakeNativeEngine : INativeEngineService
     {
         public List<(string Exe, RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> AttachCalls { get; } = [];
+        public List<(RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> UpdateCalls { get; } = [];
         public int ClearCalls { get; private set; }
         public bool ShouldFailAttach { get; set; }
 
         public bool IsProtectedExecutable(string? exeName) => NativeEngineService.CheckProtectedExecutable(exeName);
 
-        public NativeEngineStatus GetStatus() => new(true, "ConsoleModePro.Hook.x64.dll", true, 0, NativeGraphicsApi.DirectX12, 40.0, 25.0, false);
+        public NativeEngineStatus GetStatus() => new(true, "ConsoleModePro.Hook.x64.dll", true, 0, NativeGraphicsApi.DirectX12, 40.0, 25.0, false, NativeFeatureFlags.ForceFlipModel);
 
         public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
         {
@@ -52,6 +53,12 @@ public sealed class SessionOrchestratorTests
             return ShouldFailAttach
                 ? new NativeAttachResult(false, 0, "Simulated attach failure")
                 : new NativeAttachResult(true, 1234, "Attached");
+        }
+
+        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
+        {
+            UpdateCalls.Add((targetFps, pacingMode, flags));
+            return true;
         }
 
         public void ClearActiveConfig() => ClearCalls++;
@@ -180,5 +187,40 @@ public sealed class SessionOrchestratorTests
         Assert.Equal(1, engine.ClearCalls);
         Assert.Equal([144], display.SetRefreshCalls);
         Assert.Null(store.Recovery);
+    }
+
+    [Fact]
+    public void UpdateActiveProfileIfMatching_PushesLiveConfigWithoutRestart()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var store = new InMemoryConfigStore();
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
+        var profile = new GameProfile
+        {
+            ExeName = "live_game.exe",
+            DisplayName = "Live Game",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.FixedIntegerRefresh
+        };
+
+        Assert.True(orchestrator.ActivateProfile(profile, isManual: true));
+        Assert.Single(engine.AttachCalls);
+
+        profile.TargetFpsMode = TargetFpsMode.Custom;
+        profile.CustomTargetFps = 48;
+        profile.PacingMode = NativePacingMode.BusyWait;
+        profile.ForceFlipModel = true;
+        profile.AllowTearing = false;
+
+        Assert.True(orchestrator.UpdateActiveProfileIfMatching(profile));
+        Assert.Single(engine.AttachCalls); // No re-attach or restart
+        Assert.Single(engine.UpdateCalls);
+        Assert.Equal(new RationalFps(48, 1), engine.UpdateCalls[0].Fps);
+        Assert.Equal(NativePacingMode.BusyWait, engine.UpdateCalls[0].Mode);
+        Assert.Equal(NativeFeatureFlags.ForceFlipModel, engine.UpdateCalls[0].Flags);
+        Assert.Equal(SessionState.ActiveManual, orchestrator.State);
     }
 }

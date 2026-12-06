@@ -23,6 +23,7 @@
     <Content Include="..\..\build-native\$(Configuration)\ConsoleModePro.Hook.x64.dll">
       <Link>ConsoleModePro.Hook.x64.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>
   </ItemGroup>
 
