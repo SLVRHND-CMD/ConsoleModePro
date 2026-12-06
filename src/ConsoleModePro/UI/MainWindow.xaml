@@ -271,6 +271,7 @@
 
                             <CheckBox x:Name="ForceFlipModelCheck" Content="Upgrade DX11 swapchains to Flip Model (FLIP_DISCARD)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
                             <CheckBox x:Name="AllowTearingCheck" Content="Allow tearing flag (low-latency borderless VRR)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
+                            <CheckBox x:Name="EnableOverlayCheck" Content="Enable in-game Quick Access Overlay (Alt+Insert / Guide+A / LB+RB+View)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
                             <CheckBox x:Name="AutoApplyCheck" Content="Auto-attach and apply when this game launches" Foreground="{StaticResource TextPrimaryBrush}" Click="ProfileOptionChanged" />
                         </StackPanel>
                     </Border>

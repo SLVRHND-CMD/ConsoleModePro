@@ -220,7 +220,54 @@ public sealed class SessionOrchestratorTests
         Assert.Single(engine.UpdateCalls);
         Assert.Equal(new RationalFps(48, 1), engine.UpdateCalls[0].Fps);
         Assert.Equal(NativePacingMode.BusyWait, engine.UpdateCalls[0].Mode);
-        Assert.Equal(NativeFeatureFlags.ForceFlipModel, engine.UpdateCalls[0].Flags);
+        Assert.Equal(NativeFeatureFlags.ForceFlipModel | NativeFeatureFlags.EnableOverlay, engine.UpdateCalls[0].Flags);
         Assert.Equal(SessionState.ActiveManual, orchestrator.State);
+    }
+
+    [Fact]
+    public void EnableOverlay_AndSyncFromOverlayIfChanged_UpdatesActiveSession()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var store = new InMemoryConfigStore();
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
+        var profile = new GameProfile
+        {
+            ExeName = "overlay_game.exe",
+            DisplayName = "Overlay Game",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.FixedIntegerRefresh,
+            EnableOverlay = true
+        };
+
+        Assert.True(orchestrator.ActivateProfile(profile, isManual: true));
+        Assert.True(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.EnableOverlay));
+
+        var status = new NativeEngineStatus(
+            true,
+            "ConsoleModePro.Hook.x64.dll",
+            true,
+            1234,
+            NativeGraphicsApi.DirectX12,
+            60.0,
+            16.67,
+            true,
+            NativeFeatureFlags.EnableOverlay,
+            new OverlayOverrideSnapshot(
+                CommandSequence: 1,
+                TargetFps: new RationalFps(60, 1),
+                PacingMode: NativePacingMode.BusyWait,
+                HudMode: NativeOverlayHudMode.Graph,
+                MenuVisible: true));
+
+        Assert.True(orchestrator.SyncFromOverlayIfChanged(status));
+        Assert.Equal(TargetFpsMode.Performance60, orchestrator.ActiveProfile!.TargetFpsMode);
+        Assert.Equal(NativePacingMode.BusyWait, orchestrator.ActiveProfile.PacingMode);
+        Assert.Contains("60 FPS", orchestrator.StatusMessage);
+
+        // Same sequence number is idempotent
+        Assert.False(orchestrator.SyncFromOverlayIfChanged(status));
     }
 }

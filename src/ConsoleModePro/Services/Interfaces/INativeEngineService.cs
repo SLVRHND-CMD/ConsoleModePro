@@ -2,6 +2,13 @@ using ConsoleModePro.Models;
 
 namespace ConsoleModePro.Services.Interfaces;
 
+public sealed record OverlayOverrideSnapshot(
+    uint CommandSequence,
+    RationalFps TargetFps,
+    NativePacingMode PacingMode,
+    NativeOverlayHudMode HudMode,
+    bool MenuVisible);
+
 public sealed record NativeEngineStatus(
     bool HookDllPresent,
     string HookDllPath,
@@ -11,7 +18,8 @@ public sealed record NativeEngineStatus(
     double LiveFps,
     double LastFrameTimeMs,
     bool IsReceivingTelemetry,
-    NativeFeatureFlags ActiveFlags = NativeFeatureFlags.None);
+    NativeFeatureFlags ActiveFlags = NativeFeatureFlags.None,
+    OverlayOverrideSnapshot? LatestOverlayOverride = null);
 
 public sealed record NativeAttachResult(
     bool Succeeded,

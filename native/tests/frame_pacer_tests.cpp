@@ -1,7 +1,9 @@
 #include "consolemode/frame_pacer.h"
 #include "consolemode/ipc_protocol.h"
+#include "consolemode/overlay_state.h"
 #include "consolemode/swapchain_policy.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -170,6 +172,66 @@ void TestSwapChainPolicy() {
     Expect(!ShouldInjectPresentTearing(0, 0, false, false, true), "No tearing if swapchain lacks flag");
 }
 
+void TestOverlayState() {
+    using consolemode::OverlayState;
+    using consolemode::ipc::OverlayHudMode;
+    using consolemode::ipc::PacingMode;
+
+    OverlayState state;
+
+    // 1. Ring buffer wrap-around and ordering (push 100 values: 1..100, expect last 90: 11..100)
+    for (int i = 1; i <= 100; ++i) {
+        state.PushFrameTimeMs(static_cast<float>(i));
+    }
+
+    std::array<float, OverlayState::kHistoryCapacity> out{};
+    const size_t count = state.CopyHistoryOrdered(out.data(), out.size());
+    Expect(count == OverlayState::kHistoryCapacity, "Ring buffer filled to 90");
+    Expect(std::abs(out[0] - 11.0f) < 0.01f, "Oldest sample is 11 after wrap");
+    Expect(std::abs(out[89] - 100.0f) < 0.01f, "Newest sample is 100 after wrap");
+    Expect(std::abs(state.AvgMs() - 55.5f) < 0.01f, "Average is 55.5ms");
+    Expect(std::abs(state.MaxMs() - 100.0f) < 0.01f, "Max is 100ms");
+    Expect(state.P99Ms() >= 99.0f && state.P99Ms() <= 100.0f, "P99 is 99-100ms");
+
+    // 2. Rising-edge toggle debounce
+    Expect(!state.IsMenuOpen(), "Menu starts closed");
+    Expect(state.UpdateToggleInputs(true, false), "Hotkey rising edge opens menu");
+    Expect(state.IsMenuOpen(), "Menu is open");
+    Expect(!state.UpdateToggleInputs(true, false), "Holding hotkey does not toggle again");
+    Expect(state.IsMenuOpen(), "Menu stays open while held");
+    Expect(!state.UpdateToggleInputs(false, false), "Release does not toggle");
+    Expect(state.UpdateToggleInputs(false, true), "Controller chord rising edge closes menu");
+    Expect(!state.IsMenuOpen(), "Menu closed after chord");
+
+    // 3. Host sync and in-game overrides
+    state.SyncFromHostConfig(1, 40, 1, PacingMode::HybridWait, true);
+    Expect(state.IsOverlayEnabled(), "Overlay enabled from host config");
+    Expect(state.TargetFpsNum() == 40u && state.CustomFps() == 40, "Host sync sets 40 FPS");
+
+    const uint32_t seq0 = state.OverlayCommandSeq();
+    state.ApplyPresetFps(60, 1);
+    Expect(state.OverlayCommandSeq() == seq0 + 1, "Preset switch increments overlay_command_seq");
+    Expect(state.TargetFpsNum() == 60u, "Target FPS updated to 60");
+
+    state.AdjustCustomFps(-100);
+    Expect(state.CustomFps() == 15 && state.TargetFpsNum() == 15u, "Custom FPS clamped at lower bound 15");
+    state.AdjustCustomFps(500);
+    Expect(state.CustomFps() == 360 && state.TargetFpsNum() == 360u, "Custom FPS clamped at upper bound 360");
+
+    state.SetPacingMode(PacingMode::BusyWait);
+    Expect(state.PacingMode() == PacingMode::BusyWait, "Pacing mode updated");
+    Expect(state.OverlayCommandSeq() == seq0 + 4, "Each override increments command seq");
+
+    // 4. HUD mode cycling
+    Expect(state.HudMode() == OverlayHudMode::Mini, "Starts in Mini HUD");
+    state.CycleHudMode();
+    Expect(state.HudMode() == OverlayHudMode::Graph, "Cycles to Graph HUD");
+    state.CycleHudMode();
+    Expect(state.HudMode() == OverlayHudMode::Hidden, "Cycles to Hidden HUD");
+    state.CycleHudMode();
+    Expect(state.HudMode() == OverlayHudMode::Mini, "Cycles back to Mini HUD");
+}
+
 } // namespace
 
 int main() {
@@ -177,6 +239,7 @@ int main() {
     TestHybridPacingAndTelemetry();
     TestHitchRecovery();
     TestSwapChainPolicy();
+    TestOverlayState();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";

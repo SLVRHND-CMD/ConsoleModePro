@@ -1,6 +1,8 @@
 #include "dxgi_hook.h"
 #include "ipc_client.h"
+#include "overlay_renderer.h"
 #include "consolemode/frame_pacer.h"
+#include "consolemode/overlay_state.h"
 #include "consolemode/swapchain_policy.h"
 
 #include <windows.h>
@@ -29,6 +31,7 @@ using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
     IDXGIOutput*,
     IDXGISwapChain1**);
+using ExecuteCommandListsFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
 
 struct SwapChainTrackInfo {
     uint32_t injected_flags = 0;
@@ -43,9 +46,11 @@ ResizeBuffersFn g_orig_resize_buffers = nullptr;
 Present1Fn g_orig_present1 = nullptr;
 CreateSwapChainFn g_orig_create_swapchain = nullptr;
 CreateSwapChainForHwndFn g_orig_create_swapchain_for_hwnd = nullptr;
+ExecuteCommandListsFn g_orig_execute_command_lists = nullptr;
 
 std::mutex g_pacer_mutex;
 FramePacer g_pacer;
+OverlayState g_overlay_state;
 IpcClient g_ipc;
 uint32_t g_last_config_seq = 0;
 
@@ -91,6 +96,25 @@ bool IsDirectX11Device(IUnknown* device) {
     }
 
     return false;
+}
+
+void TryRegisterD3D12QueueIfPresent(IUnknown* maybe_queue) {
+    if (maybe_queue == nullptr) {
+        return;
+    }
+
+    ID3D12CommandQueue* queue = nullptr;
+    if (SUCCEEDED(maybe_queue->QueryInterface(__uuidof(ID3D12CommandQueue), reinterpret_cast<void**>(&queue))) &&
+        queue != nullptr) {
+        if (queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            ID3D12Device* dev = nullptr;
+            if (SUCCEEDED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
+                overlay::RegisterD3D12CommandQueue(dev, queue);
+                dev->Release();
+            }
+        }
+        queue->Release();
+    }
 }
 
 bool QueryTearingSupport(IUnknown* factory_unk) {
@@ -180,10 +204,11 @@ ipc::GraphicsApi DetectSwapChainApi(IDXGISwapChain* swap_chain) {
 }
 
 void OnPresentBoundary(IDXGISwapChain* swap_chain) {
-    if (g_detected_api.load(std::memory_order_relaxed) == static_cast<uint32_t>(ipc::GraphicsApi::Unknown)) {
-        const auto detected = DetectSwapChainApi(swap_chain);
-        if (detected != ipc::GraphicsApi::Unknown) {
-            g_detected_api.store(static_cast<uint32_t>(detected), std::memory_order_relaxed);
+    ipc::GraphicsApi api = static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed));
+    if (api == ipc::GraphicsApi::Unknown) {
+        api = DetectSwapChainApi(swap_chain);
+        if (api != ipc::GraphicsApi::Unknown) {
+            g_detected_api.store(static_cast<uint32_t>(api), std::memory_order_relaxed);
         }
     }
 
@@ -196,23 +221,64 @@ void OnPresentBoundary(IDXGISwapChain* swap_chain) {
             g_pacer.Configure(cfg.target_fps_num, cfg.target_fps_den, cfg.pacing_mode);
             g_current_pacing_mode.store(static_cast<uint32_t>(cfg.pacing_mode), std::memory_order_relaxed);
             g_want_allow_tearing.store((cfg.flags & ipc::FlagAllowTearing) != 0u, std::memory_order_relaxed);
+
+            const bool overlay_enabled = (cfg.flags & ipc::FlagEnableOverlay) != 0u;
+            g_overlay_state.SyncFromHostConfig(
+                cfg.config_sequence,
+                cfg.target_fps_num,
+                cfg.target_fps_den,
+                cfg.pacing_mode,
+                overlay_enabled);
+            if (overlay_enabled) {
+                g_active_flags.fetch_or(ipc::FlagEnableOverlay, std::memory_order_relaxed);
+            } else {
+                g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
+            }
         } else {
             g_pacer.Configure(0, 1, ipc::PacingMode::HybridWait);
             g_current_pacing_mode.store(static_cast<uint32_t>(ipc::PacingMode::HybridWait), std::memory_order_relaxed);
             g_want_allow_tearing.store(false, std::memory_order_relaxed);
+            g_overlay_state.SyncFromHostConfig(cfg.config_sequence, 0, 1, ipc::PacingMode::HybridWait, false);
+            g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
         }
     }
 
     g_pacer.Pace();
 
     const PacerTelemetry telemetry = g_pacer.Telemetry();
+    if (telemetry.last_frametime_us > 0) {
+        g_overlay_state.PushFrameTimeMs(static_cast<float>(telemetry.last_frametime_us) / 1000.0f);
+    }
+
+    const uint32_t flags_snapshot = g_active_flags.load(std::memory_order_relaxed);
+    if (g_overlay_state.IsOverlayEnabled()) {
+        bool config_changed = false;
+        overlay::RenderFrame(swap_chain, api, telemetry, flags_snapshot, g_overlay_state, config_changed);
+        if (config_changed) {
+            g_pacer.Configure(
+                g_overlay_state.TargetFpsNum(),
+                g_overlay_state.TargetFpsDen(),
+                g_overlay_state.PacingMode());
+            g_current_pacing_mode.store(
+                static_cast<uint32_t>(g_overlay_state.PacingMode()),
+                std::memory_order_relaxed);
+            g_ipc.WriteOverlayOverride(
+                g_overlay_state.OverlayCommandSeq(),
+                g_overlay_state.TargetFpsNum(),
+                g_overlay_state.TargetFpsDen(),
+                g_overlay_state.PacingMode(),
+                g_overlay_state.HudMode(),
+                g_overlay_state.IsMenuOpen());
+        }
+    }
+
     if (telemetry.frame_count == 1 || (telemetry.frame_count % 8) == 0) {
         g_ipc.WriteTelemetry(
-            static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed)),
+            api,
             telemetry.frame_count,
             telemetry.last_frametime_us,
             telemetry.avg_fps_x100,
-            g_active_flags.load(std::memory_order_relaxed));
+            flags_snapshot);
     }
 }
 
@@ -272,6 +338,23 @@ struct ScopedCreateGuard {
     }
 };
 
+void STDMETHODCALLTYPE HookedExecuteCommandLists(
+    ID3D12CommandQueue* self,
+    UINT num_command_lists,
+    ID3D12CommandList* const* command_lists) {
+    if (!g_in_internal_create.load(std::memory_order_relaxed) && self != nullptr) {
+        if (self->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            ID3D12Device* dev = nullptr;
+            if (SUCCEEDED(self->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
+                overlay::RegisterD3D12CommandQueue(dev, self);
+                dev->Release();
+            }
+        }
+    }
+
+    g_orig_execute_command_lists(self, num_command_lists, command_lists);
+}
+
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
     PreparePresentWaitAndFlags(self, sync_interval, flags);
     return g_orig_present(self, sync_interval, flags);
@@ -298,6 +381,8 @@ HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
         g_pacer.Reset();
     }
 
+    overlay::OnBeforeResizeBuffers(self);
+
     uint32_t injected_flags = 0;
     {
         std::lock_guard<std::mutex> lock(g_track_mutex);
@@ -316,6 +401,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
     IUnknown* pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
+    TryRegisterD3D12QueueIfPresent(pDevice);
+
     if (g_in_internal_create.load(std::memory_order_relaxed) ||
         t_in_create_swapchain ||
         pDevice == nullptr ||
@@ -380,6 +467,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
     IDXGIOutput* pRestrictToOutput,
     IDXGISwapChain1** ppSwapChain) {
+    TryRegisterD3D12QueueIfPresent(pDevice);
+
     if (g_in_internal_create.load(std::memory_order_relaxed) ||
         t_in_create_swapchain ||
         pDevice == nullptr ||
@@ -445,7 +534,55 @@ struct DxgiVtableAddresses {
     void* present1 = nullptr;
     void* create_swapchain = nullptr;
     void* create_swapchain_for_hwnd = nullptr;
+    void* d3d12_execute_command_lists = nullptr;
 };
+
+void ResolveD3D12ExecuteCommandLists(void*& out_addr) {
+    out_addr = nullptr;
+
+    ID3D12Device* d3d12_dev = nullptr;
+    HRESULT hr = D3D12CreateDevice(
+        nullptr,
+        D3D_FEATURE_LEVEL_11_0,
+        __uuidof(ID3D12Device),
+        reinterpret_cast<void**>(&d3d12_dev));
+
+    if (FAILED(hr)) {
+        IDXGIFactory4* factory4 = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory4))) &&
+            factory4 != nullptr) {
+            IDXGIAdapter* warp_adapter = nullptr;
+            if (SUCCEEDED(factory4->EnumWarpAdapter(__uuidof(IDXGIAdapter), reinterpret_cast<void**>(&warp_adapter))) &&
+                warp_adapter != nullptr) {
+                hr = D3D12CreateDevice(
+                    warp_adapter,
+                    D3D_FEATURE_LEVEL_11_0,
+                    __uuidof(ID3D12Device),
+                    reinterpret_cast<void**>(&d3d12_dev));
+                warp_adapter->Release();
+            }
+            factory4->Release();
+        }
+    }
+
+    if (SUCCEEDED(hr) && d3d12_dev != nullptr) {
+        D3D12_COMMAND_QUEUE_DESC qdesc{};
+        qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qdesc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+        ID3D12CommandQueue* cmd_queue = nullptr;
+        if (SUCCEEDED(d3d12_dev->CreateCommandQueue(
+                &qdesc,
+                __uuidof(ID3D12CommandQueue),
+                reinterpret_cast<void**>(&cmd_queue))) &&
+            cmd_queue != nullptr) {
+            void** q_vtable = *reinterpret_cast<void***>(cmd_queue);
+            // ID3D12CommandQueue::ExecuteCommandLists = vtable slot 10
+            out_addr = q_vtable[10];
+            cmd_queue->Release();
+        }
+        d3d12_dev->Release();
+    }
+}
 
 bool ResolveDxgiVtable(DxgiVtableAddresses& out) {
     out = {};
@@ -569,6 +706,8 @@ bool ResolveDxgiVtable(DxgiVtableAddresses& out) {
 
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    ResolveD3D12ExecuteCommandLists(out.d3d12_execute_command_lists);
     g_in_internal_create.store(false, std::memory_order_relaxed);
 
     return out.present != nullptr;
@@ -617,6 +756,10 @@ bool Initialize() {
         MH_CreateHook(addrs.create_swapchain_for_hwnd, reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd), reinterpret_cast<void**>(&g_orig_create_swapchain_for_hwnd));
     }
 
+    if (addrs.d3d12_execute_command_lists != nullptr) {
+        MH_CreateHook(addrs.d3d12_execute_command_lists, reinterpret_cast<void*>(&HookedExecuteCommandLists), reinterpret_cast<void**>(&g_orig_execute_command_lists));
+    }
+
     if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize();
         g_initialized.store(false);
@@ -632,6 +775,7 @@ void Shutdown() {
     }
 
     MH_DisableHook(MH_ALL_HOOKS);
+    overlay::Shutdown();
     MH_Uninitialize();
 
     {

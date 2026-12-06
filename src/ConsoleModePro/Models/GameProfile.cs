@@ -33,6 +33,7 @@ public sealed class GameProfile
     public NativePacingMode PacingMode { get; set; } = NativePacingMode.HybridWait;
     public bool ForceFlipModel { get; set; } = true;
     public bool AllowTearing { get; set; } = true;
+    public bool EnableOverlay { get; set; } = true;
     public bool AutoApply { get; set; } = true;
 
     public GameProfile Clone() => new()
@@ -46,6 +47,7 @@ public sealed class GameProfile
         PacingMode = PacingMode,
         ForceFlipModel = ForceFlipModel,
         AllowTearing = AllowTearing,
+        EnableOverlay = EnableOverlay,
         AutoApply = AutoApply
     };
 }

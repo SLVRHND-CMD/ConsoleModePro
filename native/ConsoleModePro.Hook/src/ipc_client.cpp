@@ -100,4 +100,23 @@ void IpcClient::WriteTelemetry(
     block_->heartbeat_ms = GetTickCount64();
 }
 
+void IpcClient::WriteOverlayOverride(
+    uint32_t seq,
+    uint32_t fps_num,
+    uint32_t fps_den,
+    ipc::PacingMode mode,
+    ipc::OverlayHudMode hud_mode,
+    bool visible) {
+    if (block_ == nullptr && !Connect()) {
+        return;
+    }
+
+    block_->overlay_target_fps_num = fps_num;
+    block_->overlay_target_fps_den = fps_den == 0u ? 1u : fps_den;
+    block_->overlay_pacing_mode = static_cast<uint32_t>(mode);
+    block_->overlay_hud_mode = static_cast<uint32_t>(hud_mode);
+    block_->overlay_visible = visible ? 1u : 0u;
+    block_->overlay_command_sequence = seq;
+}
+
 } // namespace consolemode

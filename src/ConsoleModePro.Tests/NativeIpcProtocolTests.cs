@@ -18,6 +18,12 @@ public sealed class NativeIpcProtocolTests
         Assert.Equal(48, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.LastFrameTimeUs)).ToInt32());
         Assert.Equal(56, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.AvgFpsX100)).ToInt32());
         Assert.Equal(64, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.HeartbeatMs)).ToInt32());
+        Assert.Equal(72, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayCommandSequence)).ToInt32());
+        Assert.Equal(76, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayTargetFpsNum)).ToInt32());
+        Assert.Equal(80, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayTargetFpsDen)).ToInt32());
+        Assert.Equal(84, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayPacingMode)).ToInt32());
+        Assert.Equal(88, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayHudMode)).ToInt32());
+        Assert.Equal(92, Marshal.OffsetOf<NativeIpcBlock>(nameof(NativeIpcBlock.OverlayVisible)).ToInt32());
     }
 
     [Theory]

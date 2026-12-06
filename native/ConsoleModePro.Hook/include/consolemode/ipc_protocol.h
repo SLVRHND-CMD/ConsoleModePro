@@ -15,6 +15,12 @@ enum class PacingMode : uint32_t {
     BusyWait = 2,
 };
 
+enum class OverlayHudMode : uint32_t {
+    Mini = 0,
+    Graph = 1,
+    Hidden = 2,
+};
+
 enum class GraphicsApi : uint32_t {
     Unknown = 0,
     DirectX11 = 1,
@@ -53,8 +59,16 @@ struct IpcBlock {
     uint32_t active_flags;
     uint64_t heartbeat_ms;
 
-    // Reserved for future milestones (OSD, Frame Gen parameters, VRR telemetry)
-    uint8_t reserved[184];
+    // Overlay -> Host live override commands (bytes 72..95)
+    uint32_t overlay_command_sequence;
+    uint32_t overlay_target_fps_num;
+    uint32_t overlay_target_fps_den;
+    uint32_t overlay_pacing_mode;
+    uint32_t overlay_hud_mode;
+    uint32_t overlay_visible;
+
+    // Reserved for future milestones (Frame Gen, VRR telemetry)
+    uint8_t reserved[160];
 };
 #pragma pack(pop)
 
@@ -67,5 +81,11 @@ static_assert(offsetof(IpcBlock, frame_count) == 40);
 static_assert(offsetof(IpcBlock, last_frametime_us) == 48);
 static_assert(offsetof(IpcBlock, avg_fps_x100) == 56);
 static_assert(offsetof(IpcBlock, heartbeat_ms) == 64);
+static_assert(offsetof(IpcBlock, overlay_command_sequence) == 72);
+static_assert(offsetof(IpcBlock, overlay_target_fps_num) == 76);
+static_assert(offsetof(IpcBlock, overlay_target_fps_den) == 80);
+static_assert(offsetof(IpcBlock, overlay_pacing_mode) == 84);
+static_assert(offsetof(IpcBlock, overlay_hud_mode) == 88);
+static_assert(offsetof(IpcBlock, overlay_visible) == 92);
 
 } // namespace consolemode::ipc

@@ -34,6 +34,13 @@ public:
         uint64_t last_frametime_us,
         uint32_t avg_fps_x100,
         uint32_t active_flags);
+    void WriteOverlayOverride(
+        uint32_t seq,
+        uint32_t fps_num,
+        uint32_t fps_den,
+        ipc::PacingMode mode,
+        ipc::OverlayHudMode hud_mode,
+        bool visible);
 
 private:
     HANDLE mapping_handle_ = nullptr;

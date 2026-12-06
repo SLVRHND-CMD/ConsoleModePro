@@ -11,6 +11,13 @@ public enum NativeGraphicsApi : uint
     OpenGL = 4
 }
 
+public enum NativeOverlayHudMode : uint
+{
+    Mini = 0,
+    Graph = 1,
+    Hidden = 2
+}
+
 [Flags]
 public enum NativeFeatureFlags : uint
 {
@@ -50,5 +57,12 @@ public unsafe struct NativeIpcBlock
     [FieldOffset(60)] public uint ActiveFlags;
     [FieldOffset(64)] public ulong HeartbeatMs;
 
-    [FieldOffset(72)] public fixed byte Reserved[184];
+    [FieldOffset(72)] public uint OverlayCommandSequence;
+    [FieldOffset(76)] public uint OverlayTargetFpsNum;
+    [FieldOffset(80)] public uint OverlayTargetFpsDen;
+    [FieldOffset(84)] public uint OverlayPacingMode;
+    [FieldOffset(88)] public uint OverlayHudMode;
+    [FieldOffset(92)] public uint OverlayVisible;
+
+    [FieldOffset(96)] public fixed byte Reserved[160];
 }

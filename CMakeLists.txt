@@ -5,10 +5,11 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Platform-independent frame pacing, swapchain policy & IPC protocol library (buildable & testable on Windows and Linux)
+# Platform-independent frame pacing, swapchain policy, overlay state & IPC protocol library
 add_library(consolemode_pacer STATIC
     native/ConsoleModePro.Hook/src/frame_pacer.cpp
     native/ConsoleModePro.Hook/src/swapchain_policy.cpp
+    native/ConsoleModePro.Hook/src/overlay_state.cpp
 )
 target_include_directories(consolemode_pacer PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/native/ConsoleModePro.Hook/include
@@ -17,17 +18,39 @@ target_include_directories(consolemode_pacer PUBLIC
 if(WIN32)
     include(FetchContent)
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
     FetchContent_Declare(
         minhook
         GIT_REPOSITORY https://github.com/TsudaKageyu/minhook.git
         GIT_TAG v1.3.4
     )
-    FetchContent_MakeAvailable(minhook)
+    FetchContent_Declare(
+        imgui
+        GIT_REPOSITORY https://github.com/ocornut/imgui.git
+        GIT_TAG v1.91.9b
+    )
+    FetchContent_MakeAvailable(minhook imgui)
+
+    add_library(imgui_static STATIC
+        ${imgui_SOURCE_DIR}/imgui.cpp
+        ${imgui_SOURCE_DIR}/imgui_draw.cpp
+        ${imgui_SOURCE_DIR}/imgui_tables.cpp
+        ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+    )
+    target_include_directories(imgui_static PUBLIC
+        ${imgui_SOURCE_DIR}
+        ${imgui_SOURCE_DIR}/backends
+    )
+    target_link_libraries(imgui_static PRIVATE d3d11 d3d12 dxgi dwmapi d3dcompiler)
 
     add_library(ConsoleModeProHook SHARED
         native/ConsoleModePro.Hook/src/dllmain.cpp
         native/ConsoleModePro.Hook/src/ipc_client.cpp
         native/ConsoleModePro.Hook/src/dxgi_hook.cpp
+        native/ConsoleModePro.Hook/src/overlay_renderer.cpp
     )
     set_target_properties(ConsoleModeProHook PROPERTIES
         OUTPUT_NAME "ConsoleModePro.Hook.x64"
@@ -46,9 +69,12 @@ if(WIN32)
     target_link_libraries(ConsoleModeProHook PRIVATE
         consolemode_pacer
         minhook
+        imgui_static
         dxgi
         d3d11
         d3d12
+        d3dcompiler
+        dwmapi
         winmm
         user32
     )

@@ -89,6 +89,15 @@ public sealed class NativeEngineService : INativeEngineService
                              nowMs >= block.HeartbeatMs &&
                              (nowMs - block.HeartbeatMs) < 5000;
 
+            OverlayOverrideSnapshot? overlayOverride = block.OverlayCommandSequence > 0
+                ? new OverlayOverrideSnapshot(
+                    block.OverlayCommandSequence,
+                    new RationalFps(block.OverlayTargetFpsNum, block.OverlayTargetFpsDen == 0 ? 1u : block.OverlayTargetFpsDen),
+                    (NativePacingMode)block.OverlayPacingMode,
+                    (NativeOverlayHudMode)block.OverlayHudMode,
+                    block.OverlayVisible != 0)
+                : null;
+
             return new NativeEngineStatus(
                 dllPresent,
                 _hookDllPath,
@@ -98,7 +107,8 @@ public sealed class NativeEngineService : INativeEngineService
                 block.AvgFpsX100 / 100.0,
                 block.LastFrameTimeUs / 1000.0,
                 receiving,
-                (NativeFeatureFlags)block.ActiveFlags);
+                (NativeFeatureFlags)block.ActiveFlags,
+                overlayOverride);
         }
     }
 
@@ -130,7 +140,7 @@ public sealed class NativeEngineService : INativeEngineService
             }
 
             (uint pid, long startTicks) = procIdentity.Value;
-            WriteIpcConfig(pid, targetFps, pacingMode, flags);
+            WriteIpcConfig(pid, targetFps, pacingMode, flags, resetOverlayOverrides: true);
 
             if (!File.Exists(_hookDllPath))
             {
@@ -174,7 +184,7 @@ public sealed class NativeEngineService : INativeEngineService
                 return false;
             }
 
-            WriteIpcConfig(block.TargetPid, targetFps, pacingMode, flags);
+            WriteIpcConfig(block.TargetPid, targetFps, pacingMode, flags, resetOverlayOverrides: false);
             _logger.Info("NativeEngine",
                 $"Updated active config for PID {block.TargetPid} -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
             return true;
@@ -190,7 +200,7 @@ public sealed class NativeEngineService : INativeEngineService
                 return;
             }
 
-            WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None);
+            WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None, resetOverlayOverrides: true);
             PruneExitedProcesses();
         }
     }
@@ -231,7 +241,8 @@ public sealed class NativeEngineService : INativeEngineService
         uint targetPid,
         RationalFps targetFps,
         NativePacingMode pacingMode,
-        NativeFeatureFlags flags)
+        NativeFeatureFlags flags,
+        bool resetOverlayOverrides)
     {
         if (_accessor is null)
         {
@@ -246,6 +257,11 @@ public sealed class NativeEngineService : INativeEngineService
         block.TargetFpsDen = targetFps.Denominator == 0 ? 1u : targetFps.Denominator;
         block.PacingMode = (uint)pacingMode;
         block.Flags = (uint)flags;
+        if (resetOverlayOverrides)
+        {
+            block.OverlayCommandSequence = 0;
+            block.OverlayVisible = 0;
+        }
         block.ConfigSequence = ++_configSequence;
         _accessor.Write(0, ref block);
     }

@@ -22,7 +22,9 @@ public sealed class SessionOrchestrator : IDisposable
 
     private SessionState _state = SessionState.Idle;
     private GameProfile? _activeProfile;
+    private string _activeHzLabel = string.Empty;
     private string _statusMessage = "Idle — waiting for a game.";
+    private uint _lastProcessedOverlaySeq;
     private bool _disposed;
 
     public SessionOrchestrator(
@@ -139,6 +141,7 @@ public sealed class SessionOrchestrator : IDisposable
             NativeFeatureFlags flags = NativeFeatureFlags.None;
             if (profile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
             if (profile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
+            if (profile.EnableOverlay) flags |= NativeFeatureFlags.EnableOverlay;
 
             bool needsHzChange = targetHz.HasValue && targetHz.Value != caps.CurrentRefreshRateHz;
             var recovery = new RecoveryState
@@ -181,13 +184,14 @@ public sealed class SessionOrchestrator : IDisposable
                 _vrrProvider.TrySetVrrEnabled(true);
             }
 
-            string hzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
+            _lastProcessedOverlaySeq = 0;
+            _activeHzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
             string fpsLabel = rationalFps.Denominator == 1
                 ? $"{rationalFps.Numerator} FPS"
                 : $"{rationalFps.EffectiveFps:0.00} FPS";
 
             SessionState newState = isManual ? SessionState.ActiveManual : SessionState.ActiveAuto;
-            SetState(newState, profile.Clone(), $"Active: {profile.DisplayName} ({fpsLabel} @ {hzLabel})");
+            SetState(newState, profile.Clone(), $"Active: {profile.DisplayName} ({fpsLabel} @ {_activeHzLabel})");
             return true;
         }
     }
@@ -210,6 +214,8 @@ public sealed class SessionOrchestrator : IDisposable
             }
 
             _configStore.ClearRecoveryState();
+            _lastProcessedOverlaySeq = 0;
+            _activeHzLabel = string.Empty;
             SetState(SessionState.Idle, null, "Idle — desktop restored.");
         }
     }
@@ -256,18 +262,80 @@ public sealed class SessionOrchestrator : IDisposable
             NativeFeatureFlags flags = NativeFeatureFlags.None;
             if (updatedProfile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
             if (updatedProfile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
+            if (updatedProfile.EnableOverlay) flags |= NativeFeatureFlags.EnableOverlay;
 
             if (!_nativeEngine.UpdateActiveConfig(rationalFps, updatedProfile.PacingMode, flags))
             {
                 return false;
             }
 
-            string hzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
+            _activeHzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
             string fpsLabel = rationalFps.Denominator == 1
                 ? $"{rationalFps.Numerator} FPS"
                 : $"{rationalFps.EffectiveFps:0.00} FPS";
 
-            SetState(_state, updatedProfile.Clone(), $"Active: {updatedProfile.DisplayName} ({fpsLabel} @ {hzLabel})");
+            SetState(_state, updatedProfile.Clone(), $"Active: {updatedProfile.DisplayName} ({fpsLabel} @ {_activeHzLabel})");
+            return true;
+        }
+    }
+
+    public bool SyncFromOverlayIfChanged(NativeEngineStatus status)
+    {
+        OverlayOverrideSnapshot? over = status.LatestOverlayOverride;
+        if (over is null)
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (_state == SessionState.Idle || _activeProfile is null)
+            {
+                return false;
+            }
+
+            if (over.CommandSequence <= _lastProcessedOverlaySeq)
+            {
+                return false;
+            }
+
+            _lastProcessedOverlaySeq = over.CommandSequence;
+            _activeProfile.PacingMode = over.PacingMode;
+
+            string fpsLabel;
+            if (over.TargetFps.IsUncapped)
+            {
+                _activeProfile.TargetFpsMode = TargetFpsMode.Off;
+                fpsLabel = "Uncapped";
+            }
+            else
+            {
+                double eff = over.TargetFps.EffectiveFps;
+                if (Math.Abs(eff - 60.0) < 0.15)
+                {
+                    _activeProfile.TargetFpsMode = TargetFpsMode.Performance60;
+                }
+                else if (Math.Abs(eff - 40.0) < 0.15)
+                {
+                    _activeProfile.TargetFpsMode = TargetFpsMode.Balanced40;
+                }
+                else if (Math.Abs(eff - 30.0) < 0.15)
+                {
+                    _activeProfile.TargetFpsMode = TargetFpsMode.Cinematic30;
+                }
+                else
+                {
+                    _activeProfile.TargetFpsMode = TargetFpsMode.Custom;
+                    _activeProfile.CustomTargetFps = Math.Clamp((int)Math.Round(eff), 15, 360);
+                }
+
+                fpsLabel = over.TargetFps.Denominator == 1
+                    ? $"{over.TargetFps.Numerator} FPS"
+                    : $"{eff:0.00} FPS";
+            }
+
+            string hzText = string.IsNullOrWhiteSpace(_activeHzLabel) ? "Active" : _activeHzLabel;
+            SetState(_state, _activeProfile.Clone(), $"Active (Overlay): {_activeProfile.DisplayName} ({fpsLabel} @ {hzText})");
             return true;
         }
     }

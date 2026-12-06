@@ -126,6 +126,8 @@ public partial class MainWindow : Window
     private void RefreshEngineStatus()
     {
         NativeEngineStatus status = _nativeEngine.GetStatus();
+        _orchestrator.SyncFromOverlayIfChanged(status);
+
         if (!status.HookDllPresent)
         {
             EngineStatusDot.Fill = (Brush)FindResource("WarningBrush");
@@ -144,6 +146,7 @@ public partial class MainWindow : Window
             List<string> active = [];
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Flip Model");
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Tearing");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.EnableOverlay)) active.Add("Overlay");
             if (active.Count > 0)
             {
                 featureLabel = $" • {string.Join(" + ", active)}";
@@ -217,6 +220,7 @@ public partial class MainWindow : Window
         PacingModeCombo.SelectedIndex = (int)profile.PacingMode;
         ForceFlipModelCheck.IsChecked = profile.ForceFlipModel;
         AllowTearingCheck.IsChecked = profile.AllowTearing;
+        EnableOverlayCheck.IsChecked = profile.EnableOverlay;
         AutoApplyCheck.IsChecked = profile.AutoApply;
 
         _suppressUiEvents = false;
@@ -315,6 +319,7 @@ public partial class MainWindow : Window
 
         profile.ForceFlipModel = ForceFlipModelCheck.IsChecked == true;
         profile.AllowTearing = AllowTearingCheck.IsChecked == true;
+        profile.EnableOverlay = EnableOverlayCheck.IsChecked == true;
         profile.AutoApply = AutoApplyCheck.IsChecked == true;
 
         _configStore.SaveConfig(_config);
