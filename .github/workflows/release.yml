@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  linux-native-pacer-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & Test Platform-Independent C++20 Frame Pacer
+        run: |
+          cmake -B build-native -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-native
+          ctest --test-dir build-native --output-on-failure
+
+  release-win-x64:
+    needs: [linux-native-pacer-tests]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Native Hook (CMake x64)
+        run: cmake -B build-native -A x64
+
+      - name: Build Native Hook (Release x64)
+        run: cmake --build build-native --config Release
+
+      - name: Run C++ Native Tests
+        run: ctest --test-dir build-native -C Release --output-on-failure
+
+      - name: Setup .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build ConsoleModePro Solution
+        run: dotnet build ConsoleModePro.sln -c Release --nologo
+
+      - name: Verify Native DLLs Copied to App Output
+        shell: pwsh
+        run: |
+          foreach ($file in @("ConsoleModePro.Hook.x64.dll", "ConsoleModePro.Drivers.x64.dll")) {
+            $nativePath = "build-native\Release\$file"
+            $appPath = "src\ConsoleModePro\bin\Release\net8.0-windows\$file"
+            if (-not (Test-Path -LiteralPath $nativePath)) {
+              throw "Missing $nativePath"
+            }
+            if (-not (Test-Path -LiteralPath $appPath)) {
+              throw "Missing $appPath"
+            }
+          }
+
+      - name: Run C# Unit Tests
+        run: dotnet test ConsoleModePro.sln -c Release --no-build --nologo
+
+      - name: Publish, Package & Checksum Release Bundle (win-x64)
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $semVer = $tag -replace '^v', ''
+          $baseVer = ($semVer -split '[-+]')[0]
+          if ($baseVer -match '^(\d+)\.(\d+)\.(\d+)$') {
+            $numVer = "$baseVer.0"
+          } else {
+            $numVer = "1.0.0.0"
+          }
+
+          $bundleDir = "dist\ConsoleModePro-win-x64"
+          dotnet publish src/ConsoleModePro/ConsoleModePro.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:PublishReadyToRun=true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:Version=$semVer `
+            -p:AssemblyVersion=$numVer `
+            -p:FileVersion=$numVer `
+            -o $bundleDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "dotnet publish failed with exit code $LASTEXITCODE"
+          }
+
+          foreach ($dll in @("ConsoleModePro.Hook.x64.dll", "ConsoleModePro.Drivers.x64.dll")) {
+            $dest = Join-Path $bundleDir $dll
+            if (-not (Test-Path -LiteralPath $dest)) {
+              Copy-Item -LiteralPath "build-native\Release\$dll" -Destination $dest -Force
+            }
+          }
+
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $bundleDir "LICENSE") -Force
+          Copy-Item -LiteralPath "NOTICE.md" -Destination (Join-Path $bundleDir "NOTICE.md") -Force
+
+          foreach ($file in @("ConsoleModePro.exe", "ConsoleModePro.Hook.x64.dll", "ConsoleModePro.Drivers.x64.dll", "LICENSE", "NOTICE.md")) {
+            $path = Join-Path $bundleDir $file
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Missing release bundle file: $path"
+            }
+            $sizeKb = [Math]::Round((Get-Item -LiteralPath $path).Length / 1KB, 1)
+            Write-Host "Bundled $file ($sizeKb KB)"
+          }
+
+          $zipName = "ConsoleModePro-$tag-win-x64.zip"
+          $zipPath = Join-Path "dist" $zipName
+          Compress-Archive -Path "$bundleDir\*" -DestinationPath $zipPath -Force
+
+          $hashTargets = @(
+            @{ Path = $zipPath; Name = $zipName },
+            @{ Path = (Join-Path $bundleDir "ConsoleModePro.exe"); Name = "ConsoleModePro.exe" },
+            @{ Path = (Join-Path $bundleDir "ConsoleModePro.Hook.x64.dll"); Name = "ConsoleModePro.Hook.x64.dll" },
+            @{ Path = (Join-Path $bundleDir "ConsoleModePro.Drivers.x64.dll"); Name = "ConsoleModePro.Drivers.x64.dll" }
+          )
+
+          $hashLines = foreach ($item in $hashTargets) {
+            $hash = (Get-FileHash -LiteralPath $item.Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($item.Name)"
+          }
+
+          $sumsFullPath = [System.IO.Path]::GetFullPath("dist\SHA256SUMS.txt")
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($sumsFullPath, ($hashLines -join "`n") + "`n", $utf8NoBom)
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zipPath = "dist\ConsoleModePro-$tag-win-x64.zip"
+          $sumsPath = "dist\SHA256SUMS.txt"
+
+          $releaseArgs = @(
+            "release", "create", $tag,
+            $zipPath,
+            $sumsPath,
+            "--title", "ConsoleMode Pro $tag",
+            "--generate-notes"
+          )
+
+          if ($tag.Contains("-")) {
+            $releaseArgs += "--prerelease"
+          } else {
+            $releaseArgs += "--latest"
+          }
+
+          & gh @releaseArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }

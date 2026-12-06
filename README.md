@@ -46,15 +46,16 @@ See [spec.md](./spec.md) for the full roadmap (including M4 Console-Grade Dynami
 
 ## Download & Run (Windows x64)
 
-Every push to `main` builds a self-contained Windows bundle on GitHub Actions (no `.NET 8 SDK` or `Visual Studio 2022` needed to run):
+Self-contained Windows bundles require no `.NET 8 SDK` or `Visual Studio 2022` to run:
 
-1. Open the [**GitHub Actions CI**](https://github.com/SLVRHND-CMD/ConsoleModePro/actions) tab and select the latest green **`CI`** workflow run.
-2. Scroll to **Artifacts** and download **`ConsoleModePro-win-x64`**.
-3. Extract the `.zip` into any folder and keep these three files together:
+1. Download **`ConsoleModePro-v1.0.0-win-x64.zip`** (and optionally `SHA256SUMS.txt` to verify integrity) from [**GitHub Releases**](https://github.com/SLVRHND-CMD/ConsoleModePro/releases/latest).
+2. Extract the `.zip` into any folder and keep these three files together:
    - `ConsoleModePro.exe`
    - `ConsoleModePro.Hook.x64.dll`
    - `ConsoleModePro.Drivers.x64.dll`
-4. Run `ConsoleModePro.exe` (use *Run as administrator* only if a specific game itself runs elevated), check **Ready Check**, add your game profile, and click **Launch Game** or **Apply Now**.
+3. Run `ConsoleModePro.exe` (use *Run as administrator* only if a specific game itself runs elevated), check **Ready Check**, add your game profile, and click **Launch Game** or **Apply Now**.
+
+*Want unreleased development builds? Open the [**GitHub Actions CI**](https://github.com/SLVRHND-CMD/ConsoleModePro/actions) tab, select the latest green **`CI`** run on `main`, and download the **`ConsoleModePro-win-x64`** artifact.*
 
 ---
 
