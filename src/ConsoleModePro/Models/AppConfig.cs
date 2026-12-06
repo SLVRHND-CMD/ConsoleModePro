@@ -23,5 +23,7 @@ public sealed class RecoveryState
     public string ActiveExeName { get; set; } = string.Empty;
     public bool RefreshRateWasChanged { get; set; }
     public bool NativeEngineWasActive { get; set; }
+    public bool VrrWasChanged { get; set; }
+    public bool OriginalVrrEnabled { get; set; }
     public DateTime SavedAtUtc { get; set; } = DateTime.UtcNow;
 }

@@ -29,14 +29,18 @@ jobs:
       - name: Build ConsoleModePro Solution
         run: dotnet build ConsoleModePro.sln -c Release --nologo
 
-      - name: Verify Native Hook DLL Copied to App Output
+      - name: Verify Native DLLs Copied to App Output
         shell: pwsh
         run: |
-          if (-not (Test-Path -LiteralPath "build-native\Release\ConsoleModePro.Hook.x64.dll")) {
-            throw "Missing build-native\Release\ConsoleModePro.Hook.x64.dll"
-          }
-          if (-not (Test-Path -LiteralPath "src\ConsoleModePro\bin\Release\net8.0-windows\ConsoleModePro.Hook.x64.dll")) {
-            throw "Missing src\ConsoleModePro\bin\Release\net8.0-windows\ConsoleModePro.Hook.x64.dll"
+          foreach ($file in @("ConsoleModePro.Hook.x64.dll", "ConsoleModePro.Drivers.x64.dll")) {
+            $nativePath = "build-native\Release\$file"
+            $appPath = "src\ConsoleModePro\bin\Release\net8.0-windows\$file"
+            if (-not (Test-Path -LiteralPath $nativePath)) {
+              throw "Missing $nativePath"
+            }
+            if (-not (Test-Path -LiteralPath $appPath)) {
+              throw "Missing $appPath"
+            }
           }
 
       - name: Run C# Unit Tests

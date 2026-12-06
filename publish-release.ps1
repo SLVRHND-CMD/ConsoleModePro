@@ -7,14 +7,17 @@ $ErrorActionPreference = "Stop"
 
 $nativeBuildDir = Join-Path $PSScriptRoot "build-native"
 $nativeHookDll = Join-Path $nativeBuildDir "Release\ConsoleModePro.Hook.x64.dll"
+$nativeDriversDll = Join-Path $nativeBuildDir "Release\ConsoleModePro.Drivers.x64.dll"
 $projectPath = Join-Path $PSScriptRoot "src\ConsoleModePro\ConsoleModePro.csproj"
 $releasesDir = Join-Path $PSScriptRoot "releases"
 $previousDir = Join-Path $releasesDir "previous"
 $stagingDir = Join-Path $releasesDir ".staging"
 $latestExe = Join-Path $releasesDir "ConsoleModePro.exe"
-$latestDll = Join-Path $releasesDir "ConsoleModePro.Hook.x64.dll"
+$latestHookDll = Join-Path $releasesDir "ConsoleModePro.Hook.x64.dll"
+$latestDriversDll = Join-Path $releasesDir "ConsoleModePro.Drivers.x64.dll"
 $previousExe = Join-Path $previousDir "ConsoleModePro.exe"
-$previousDll = Join-Path $previousDir "ConsoleModePro.Hook.x64.dll"
+$previousHookDll = Join-Path $previousDir "ConsoleModePro.Hook.x64.dll"
+$previousDriversDll = Join-Path $previousDir "ConsoleModePro.Drivers.x64.dll"
 
 # Guard against replacing a running release executable.
 $running = Get-Process -Name "ConsoleModePro" -ErrorAction SilentlyContinue
@@ -29,7 +32,7 @@ foreach ($proc in $running) {
     }
 }
 
-Write-Host "Configuring and building native C++20 hook (Release x64)..."
+Write-Host "Configuring and building native C++20 hook & VRR driver DLLs (Release x64)..."
 & cmake -S $PSScriptRoot -B $nativeBuildDir -A x64
 if ($LASTEXITCODE -ne 0) {
     throw "cmake configure failed with exit code $LASTEXITCODE."
@@ -42,6 +45,9 @@ if ($LASTEXITCODE -ne 0) {
 
 if (-not (Test-Path -LiteralPath $nativeHookDll)) {
     throw "Expected native hook DLL not found at '$nativeHookDll'."
+}
+if (-not (Test-Path -LiteralPath $nativeDriversDll)) {
+    throw "Expected native drivers DLL not found at '$nativeDriversDll'."
 }
 
 if (Test-Path -LiteralPath $stagingDir) {
@@ -74,12 +80,16 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $stagedExe = Join-Path $stagingDir "ConsoleModePro.exe"
-$stagedDll = Join-Path $stagingDir "ConsoleModePro.Hook.x64.dll"
+$stagedHookDll = Join-Path $stagingDir "ConsoleModePro.Hook.x64.dll"
+$stagedDriversDll = Join-Path $stagingDir "ConsoleModePro.Drivers.x64.dll"
 if (-not (Test-Path -LiteralPath $stagedExe)) {
     throw "Expected published executable was not found at '$stagedExe'."
 }
-if (-not (Test-Path -LiteralPath $stagedDll)) {
-    Copy-Item -LiteralPath $nativeHookDll -Destination $stagedDll -Force
+if (-not (Test-Path -LiteralPath $stagedHookDll)) {
+    Copy-Item -LiteralPath $nativeHookDll -Destination $stagedHookDll -Force
+}
+if (-not (Test-Path -LiteralPath $stagedDriversDll)) {
+    Copy-Item -LiteralPath $nativeDriversDll -Destination $stagedDriversDll -Force
 }
 
 New-Item -ItemType Directory -Path $releasesDir -Force | Out-Null
@@ -90,20 +100,25 @@ if (Test-Path -LiteralPath $latestExe) {
     Move-Item -LiteralPath $latestExe -Destination $previousExe -Force
     $savedPrevious = $true
 }
-if (Test-Path -LiteralPath $latestDll) {
-    Move-Item -LiteralPath $latestDll -Destination $previousDll -Force
+if (Test-Path -LiteralPath $latestHookDll) {
+    Move-Item -LiteralPath $latestHookDll -Destination $previousHookDll -Force
+}
+if (Test-Path -LiteralPath $latestDriversDll) {
+    Move-Item -LiteralPath $latestDriversDll -Destination $previousDriversDll -Force
 }
 
 Move-Item -LiteralPath $stagedExe -Destination $latestExe -Force
-Move-Item -LiteralPath $stagedDll -Destination $latestDll -Force
+Move-Item -LiteralPath $stagedHookDll -Destination $latestHookDll -Force
+Move-Item -LiteralPath $stagedDriversDll -Destination $latestDriversDll -Force
 
 if (Test-Path -LiteralPath $stagingDir) {
     Remove-Item -LiteralPath $stagingDir -Recurse -Force
 }
 
 $exeMb = [Math]::Round((Get-Item -LiteralPath $latestExe).Length / 1MB, 2)
-$dllKb = [Math]::Round((Get-Item -LiteralPath $latestDll).Length / 1KB, 1)
-Write-Host "Published ConsoleMode Pro release: $latestExe ($exeMb MB) + $latestDll ($dllKb KB)"
+$hookKb = [Math]::Round((Get-Item -LiteralPath $latestHookDll).Length / 1KB, 1)
+$drvKb = [Math]::Round((Get-Item -LiteralPath $latestDriversDll).Length / 1KB, 1)
+Write-Host "Published ConsoleMode Pro release: $latestExe ($exeMb MB) + Hook ($hookKb KB) + Drivers ($drvKb KB)"
 if ($savedPrevious) {
     Write-Host "Backed up previous release to: $previousDir"
 }

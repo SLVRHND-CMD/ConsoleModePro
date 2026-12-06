@@ -18,10 +18,17 @@
     <InternalsVisibleTo Include="ConsoleModePro.Tests" />
   </ItemGroup>
 
-  <!-- Copy built native hook DLL into output directory if present -->
+  <!-- Copy built native hook & VRR driver DLLs into output directory if present -->
   <ItemGroup Condition="Exists('..\..\build-native\$(Configuration)\ConsoleModePro.Hook.x64.dll')">
     <Content Include="..\..\build-native\$(Configuration)\ConsoleModePro.Hook.x64.dll">
       <Link>ConsoleModePro.Hook.x64.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </Content>
+  </ItemGroup>
+  <ItemGroup Condition="Exists('..\..\build-native\$(Configuration)\ConsoleModePro.Drivers.x64.dll')">
+    <Content Include="..\..\build-native\$(Configuration)\ConsoleModePro.Drivers.x64.dll">
+      <Link>ConsoleModePro.Drivers.x64.dll</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </Content>

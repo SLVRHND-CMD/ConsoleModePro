@@ -270,4 +270,125 @@ public sealed class SessionOrchestratorTests
         // Same sequence number is idempotent
         Assert.False(orchestrator.SyncFromOverlayIfChanged(status));
     }
+
+    private sealed class FakeVrrProvider : IVrrProvider
+    {
+        public GpuVrrVendor Vendor { get; set; } = GpuVrrVendor.Nvidia;
+        public string ProviderSummary => Vendor == GpuVrrVendor.Amd ? "AMD FreeSync (ADLX)" : "NVIDIA G-Sync (NVAPI)";
+        public bool IsSupported { get; set; } = true;
+        public bool Enabled { get; set; }
+        public List<bool> SetCalls { get; } = [];
+
+        public bool IsVrrEnabled() => Enabled;
+
+        public bool TrySetVrrEnabled(bool enabled)
+        {
+            if (!IsSupported) return false;
+            SetCalls.Add(enabled);
+            Enabled = enabled;
+            return true;
+        }
+
+        public void Dispose() { }
+    }
+
+    [Fact]
+    public void VrrStrategy_EnablesVrrWhenOff_SavesRecovery_AndRestoresOffOnExit()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var vrr = new FakeVrrProvider { Enabled = false };
+        var store = new InMemoryConfigStore();
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, vrr, store);
+        bool ok = orchestrator.ActivateProfile(new GameProfile
+        {
+            ExeName = "vrr_game.exe",
+            DisplayName = "VRR Game",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.Vrr
+        }, isManual: true);
+
+        Assert.True(ok);
+        Assert.True(vrr.Enabled);
+        Assert.Equal([true], vrr.SetCalls);
+        Assert.NotNull(store.Recovery);
+        Assert.True(store.Recovery!.VrrWasChanged);
+        Assert.False(store.Recovery.OriginalVrrEnabled);
+
+        orchestrator.Deactivate();
+
+        Assert.False(vrr.Enabled);
+        Assert.Equal([true, false], vrr.SetCalls);
+        Assert.Null(store.Recovery);
+    }
+
+    [Fact]
+    public void FixedIntegerStrategy_DisablesVrrWhenOn_AndRestoresOnExit()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var vrr = new FakeVrrProvider { Vendor = GpuVrrVendor.Amd, Enabled = true };
+        var store = new InMemoryConfigStore();
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, vrr, store);
+        bool ok = orchestrator.ActivateProfile(new GameProfile
+        {
+            ExeName = "fixed_game.exe",
+            DisplayName = "Fixed Refresh Game",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.FixedIntegerRefresh
+        }, isManual: true);
+
+        Assert.True(ok);
+        Assert.False(vrr.Enabled);
+        Assert.Equal([false], vrr.SetCalls);
+        Assert.True(store.Recovery!.VrrWasChanged);
+        Assert.True(store.Recovery.OriginalVrrEnabled);
+
+        orchestrator.Deactivate();
+
+        Assert.True(vrr.Enabled);
+        Assert.Equal([false, true], vrr.SetCalls);
+    }
+
+    [Fact]
+    public void RecoverIfNeeded_RestoresOriginalVrrStateAfterCrash()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var vrr = new FakeVrrProvider { Enabled = false };
+        var store = new InMemoryConfigStore
+        {
+            Recovery = new RecoveryState
+            {
+                OriginalRefreshRateHz = 144,
+                ActiveExeName = "crashed_vrr.exe",
+                NativeEngineWasActive = true,
+                VrrWasChanged = true,
+                OriginalVrrEnabled = true
+            }
+        };
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, vrr, store);
+        orchestrator.RecoverIfNeeded();
+
+        Assert.True(vrr.Enabled);
+        Assert.Equal([true], vrr.SetCalls);
+        Assert.Null(store.Recovery);
+    }
+
+    [Fact]
+    public void NativeVrrProvider_InitializesGracefullyWithoutHardwareGpus()
+    {
+        using var provider = new NativeVrrProvider();
+        // Should never throw on CI runners lacking NVIDIA/AMD GPUs; queries remain safe read-only calls.
+        _ = provider.Vendor;
+        _ = provider.IsSupported;
+        _ = provider.IsVrrEnabled();
+        Assert.False(string.IsNullOrWhiteSpace(provider.ProviderSummary));
+    }
 }

@@ -32,6 +32,7 @@ public partial class MainWindow : Window
     private readonly IDisplayService _displayService;
     private readonly INativeEngineService _nativeEngine;
     private readonly IProcessWatcher _processWatcher;
+    private readonly IVrrProvider _vrrProvider;
     private readonly IConfigStore _configStore;
     private readonly IStartupService _startupService;
     private readonly SessionOrchestrator _orchestrator;
@@ -48,6 +49,7 @@ public partial class MainWindow : Window
         IDisplayService displayService,
         INativeEngineService nativeEngine,
         IProcessWatcher processWatcher,
+        IVrrProvider vrrProvider,
         IConfigStore configStore,
         IStartupService startupService,
         SessionOrchestrator orchestrator,
@@ -59,6 +61,7 @@ public partial class MainWindow : Window
         _displayService = displayService;
         _nativeEngine = nativeEngine;
         _processWatcher = processWatcher;
+        _vrrProvider = vrrProvider;
         _configStore = configStore;
         _startupService = startupService;
         _orchestrator = orchestrator;
@@ -110,6 +113,7 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(() =>
         {
             UpdateSessionBanner(state, message);
+            RefreshDisplayCapabilities();
             RefreshEngineStatus();
         });
     }
@@ -118,9 +122,13 @@ public partial class MainWindow : Window
     {
         DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
         MonitorSummaryText.Text = $"Display: {caps.Width}×{caps.Height} @ {caps.CurrentRefreshRateHz}Hz";
-        MonitorCapabilityText.Text = caps.Supports40Fps
+        string fpsSummary = caps.Supports40Fps
             ? $"Max {caps.MaxRefreshRateHz}Hz • 60 / 40 / 30 / Custom FPS ready"
             : $"Max {caps.MaxRefreshRateHz}Hz • 60 / 30 / Custom FPS ready (120Hz+ needed for 40 FPS)";
+        string vrrSummary = _vrrProvider.IsSupported
+            ? $"{_vrrProvider.ProviderSummary}: {(_vrrProvider.IsVrrEnabled() ? "On" : "Off")}"
+            : _vrrProvider.ProviderSummary;
+        MonitorCapabilityText.Text = $"{fpsSummary}\n{vrrSummary}";
     }
 
     private void RefreshEngineStatus()

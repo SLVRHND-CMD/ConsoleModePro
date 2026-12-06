@@ -30,6 +30,7 @@ public partial class App : Application
     private IAppLogger _logger = NullAppLogger.Instance;
     private IConfigStore? _configStore;
     private INativeEngineService? _nativeEngine;
+    private IVrrProvider? _vrrProvider;
     private ProcessWatcher? _processWatcher;
     private SessionOrchestrator? _orchestrator;
     private TrayManager? _trayManager;
@@ -70,7 +71,7 @@ public partial class App : Application
         _configStore = new ConfigStore(_logger);
         IDisplayService displayService = new DisplayService(_logger);
         _nativeEngine = new NativeEngineService(_logger);
-        IVrrProvider vrrProvider = new NoOpVrrProvider();
+        _vrrProvider = new NativeVrrProvider(_logger);
         IStartupService startupService = new StartupService(_logger);
         _processWatcher = new ProcessWatcher(_logger);
 
@@ -78,7 +79,7 @@ public partial class App : Application
             displayService,
             _nativeEngine,
             _processWatcher,
-            vrrProvider,
+            _vrrProvider,
             _configStore,
             _logger);
 
@@ -99,6 +100,7 @@ public partial class App : Application
             displayService,
             _nativeEngine,
             _processWatcher,
+            _vrrProvider,
             _configStore,
             startupService,
             _orchestrator,
@@ -241,6 +243,7 @@ public partial class App : Application
 
         _processWatcher?.Dispose();
         _nativeEngine?.Dispose();
+        _vrrProvider?.Dispose();
         _trayManager?.Dispose();
         _showWindowEvent?.Dispose();
         _shutdownCts?.Dispose();

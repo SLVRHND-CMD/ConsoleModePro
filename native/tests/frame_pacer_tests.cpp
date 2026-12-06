@@ -2,11 +2,14 @@
 #include "consolemode/ipc_protocol.h"
 #include "consolemode/overlay_state.h"
 #include "consolemode/swapchain_policy.h"
+#include "consolemode/vrr_controller.h"
 
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <memory>
+#include <vector>
 
 namespace {
 
@@ -232,6 +235,97 @@ void TestOverlayState() {
     Expect(state.HudMode() == OverlayHudMode::Mini, "Cycles back to Mini HUD");
 }
 
+class MockVrrBackend final : public consolemode::vrr::IVrrBackend {
+public:
+    MockVrrBackend(consolemode::vrr::GpuVendor vendor, bool init_ok, bool supported, bool initial_enabled)
+        : vendor_(vendor), init_ok_(init_ok), supported_(supported), enabled_(initial_enabled) {}
+
+    consolemode::vrr::GpuVendor Vendor() const override { return vendor_; }
+    bool Initialize() override {
+        ++init_calls;
+        return init_ok_;
+    }
+    void Shutdown() override { ++shutdown_calls; }
+    bool IsSupported() const override { return supported_; }
+    bool IsEnabled() const override { return enabled_; }
+    bool SetEnabled(bool enabled) override {
+        if (!supported_) return false;
+        enabled_ = enabled;
+        return true;
+    }
+
+    int init_calls = 0;
+    int shutdown_calls = 0;
+
+private:
+    consolemode::vrr::GpuVendor vendor_;
+    bool init_ok_;
+    bool supported_;
+    bool enabled_;
+};
+
+void TestVrrController() {
+    using namespace consolemode::vrr;
+
+    // 1. NVIDIA absent + AMD present with FreeSync -> selects AMD and toggles cleanly
+    {
+        std::vector<std::unique_ptr<IVrrBackend>> backends;
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Nvidia, false, false, false));
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Amd, true, true, false));
+        VrrController ctrl(std::move(backends));
+
+        Expect(ctrl.Initialize(), "Initializes when AMD backend succeeds");
+        auto s = ctrl.QueryStatus();
+        Expect(s.vendor == GpuVendor::Amd && s.driver_available && s.supported && !s.enabled, "Reports AMD FreeSync off");
+        Expect(ctrl.SetEnabled(true), "Enables AMD FreeSync");
+        Expect(ctrl.QueryStatus().enabled, "AMD FreeSync now enabled");
+        Expect(ctrl.SetEnabled(false), "Disables AMD FreeSync");
+        Expect(!ctrl.QueryStatus().enabled, "AMD FreeSync disabled again");
+        ctrl.Shutdown();
+        Expect(ctrl.QueryStatus().vendor == GpuVendor::None, "Reset to None on Shutdown");
+    }
+
+    // 2. NVIDIA present without VRR display + AMD present with VRR display -> prefers VRR-capable AMD
+    {
+        std::vector<std::unique_ptr<IVrrBackend>> backends;
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Nvidia, true, false, false));
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Amd, true, true, true));
+        VrrController ctrl(std::move(backends));
+
+        Expect(ctrl.Initialize(), "Initializes across dual-GPU system");
+        auto s = ctrl.QueryStatus();
+        Expect(s.vendor == GpuVendor::Amd && s.supported && s.enabled, "Selects first VRR-capable backend");
+    }
+
+    // 3. NVIDIA present without VRR display only -> reports Nvidia, supported=false, SetEnabled=false
+    {
+        std::vector<std::unique_ptr<IVrrBackend>> backends;
+        auto* nv_raw = new MockVrrBackend(GpuVendor::Nvidia, true, false, false);
+        backends.emplace_back(nv_raw);
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Amd, false, false, false));
+        VrrController ctrl(std::move(backends));
+
+        Expect(ctrl.Initialize(), "Initializes with driver fallback");
+        auto s = ctrl.QueryStatus();
+        Expect(s.vendor == GpuVendor::Nvidia && s.driver_available && !s.supported, "Reports Nvidia driver without VRR");
+        Expect(!ctrl.SetEnabled(true), "Rejects SetEnabled when VRR unsupported");
+        ctrl.Shutdown();
+        Expect(nv_raw->shutdown_calls == 1, "Shutdown called once on initialized backend");
+    }
+
+    // 4. No GPU drivers present
+    {
+        std::vector<std::unique_ptr<IVrrBackend>> backends;
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Nvidia, false, false, false));
+        backends.push_back(std::make_unique<MockVrrBackend>(GpuVendor::Amd, false, false, false));
+        VrrController ctrl(std::move(backends));
+
+        Expect(!ctrl.Initialize(), "Initialize returns false when no drivers present");
+        auto s = ctrl.QueryStatus();
+        Expect(s.vendor == GpuVendor::None && !s.driver_available && !s.supported, "Status reports None");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -240,6 +334,7 @@ int main() {
     TestHitchRecovery();
     TestSwapChainPolicy();
     TestOverlayState();
+    TestVrrController();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";

@@ -5,14 +5,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Platform-independent frame pacing, swapchain policy, overlay state & IPC protocol library
+# Platform-independent frame pacing, swapchain policy, overlay state, VRR controller & IPC protocol library
 add_library(consolemode_pacer STATIC
     native/ConsoleModePro.Hook/src/frame_pacer.cpp
     native/ConsoleModePro.Hook/src/swapchain_policy.cpp
     native/ConsoleModePro.Hook/src/overlay_state.cpp
+    native/ConsoleModePro.Drivers/src/vrr_controller.cpp
 )
 target_include_directories(consolemode_pacer PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/native/ConsoleModePro.Hook/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/native/ConsoleModePro.Drivers/include
 )
 
 if(WIN32)
@@ -29,7 +31,18 @@ if(WIN32)
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
         GIT_TAG v1.91.9b
     )
-    FetchContent_MakeAvailable(minhook imgui)
+    FetchContent_Declare(
+        nvapi
+        GIT_REPOSITORY https://github.com/NVIDIA/nvapi.git
+        GIT_TAG 51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e
+    )
+    FetchContent_Declare(
+        adlx
+        GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/ADLX.git
+        GIT_TAG v2.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(minhook imgui nvapi adlx)
 
     add_library(imgui_static STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp
@@ -45,6 +58,18 @@ if(WIN32)
         ${imgui_SOURCE_DIR}/backends
     )
     target_link_libraries(imgui_static PRIVATE d3d11 d3d12 dxgi dwmapi d3dcompiler)
+
+    add_library(adlx_helper STATIC
+        ${adlx_SOURCE_DIR}/SDK/ADLXHelper/Windows/Cpp/ADLXHelper.cpp
+        ${adlx_SOURCE_DIR}/SDK/Platform/Windows/WinAPIs.cpp
+    )
+    target_include_directories(adlx_helper PUBLIC
+        ${adlx_SOURCE_DIR}
+    )
+    target_compile_definitions(adlx_helper PUBLIC
+        UNICODE
+        _UNICODE
+    )
 
     add_library(ConsoleModeProHook SHARED
         native/ConsoleModePro.Hook/src/dllmain.cpp
@@ -76,6 +101,34 @@ if(WIN32)
         d3dcompiler
         dwmapi
         winmm
+        user32
+    )
+
+    add_library(ConsoleModeProDrivers SHARED
+        native/ConsoleModePro.Drivers/src/nvapi_vrr_backend.cpp
+        native/ConsoleModePro.Drivers/src/adlx_vrr_backend.cpp
+        native/ConsoleModePro.Drivers/src/drivers_exports.cpp
+    )
+    set_target_properties(ConsoleModeProDrivers PROPERTIES
+        OUTPUT_NAME "ConsoleModePro.Drivers.x64"
+        PREFIX ""
+    )
+    target_include_directories(ConsoleModeProDrivers PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/native/ConsoleModePro.Drivers/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/native/ConsoleModePro.Drivers/src
+        ${nvapi_SOURCE_DIR}
+        ${adlx_SOURCE_DIR}
+    )
+    target_compile_definitions(ConsoleModeProDrivers PRIVATE
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE
+        _UNICODE
+    )
+    target_link_libraries(ConsoleModeProDrivers PRIVATE
+        consolemode_pacer
+        adlx_helper
+        ${nvapi_SOURCE_DIR}/amd64/nvapi64.lib
         user32
     )
 endif()

@@ -100,6 +100,11 @@ public sealed class SessionOrchestrator : IDisposable
             }
         }
 
+        if (recovery.VrrWasChanged && _vrrProvider.IsSupported)
+        {
+            _vrrProvider.TrySetVrrEnabled(recovery.OriginalVrrEnabled);
+        }
+
         if (displayRestored)
         {
             _configStore.ClearRecoveryState();
@@ -144,6 +149,10 @@ public sealed class SessionOrchestrator : IDisposable
             if (profile.EnableOverlay) flags |= NativeFeatureFlags.EnableOverlay;
 
             bool needsHzChange = targetHz.HasValue && targetHz.Value != caps.CurrentRefreshRateHz;
+            bool desiredVrr = (profile.SyncStrategy == SyncStrategy.Vrr);
+            bool originalVrr = _vrrProvider.IsSupported && _vrrProvider.IsVrrEnabled();
+            bool needsVrrChange = _vrrProvider.IsSupported && (originalVrr != desiredVrr);
+
             var recovery = new RecoveryState
             {
                 OriginalRefreshRateHz = caps.CurrentRefreshRateHz,
@@ -151,6 +160,8 @@ public sealed class SessionOrchestrator : IDisposable
                 ActiveExeName = exeName,
                 RefreshRateWasChanged = needsHzChange,
                 NativeEngineWasActive = true,
+                VrrWasChanged = needsVrrChange,
+                OriginalVrrEnabled = originalVrr,
                 SavedAtUtc = DateTime.UtcNow
             };
             _configStore.SaveRecoveryStateAtomic(recovery);
@@ -179,9 +190,11 @@ public sealed class SessionOrchestrator : IDisposable
                 }
             }
 
-            if (profile.SyncStrategy == SyncStrategy.Vrr && _vrrProvider.IsSupported)
+            if (needsVrrChange && !_vrrProvider.TrySetVrrEnabled(desiredVrr))
             {
-                _vrrProvider.TrySetVrrEnabled(true);
+                recovery.VrrWasChanged = false;
+                _configStore.SaveRecoveryStateAtomic(recovery);
+                _logger.Warn("Orchestrator", $"Could not toggle hardware VRR to {desiredVrr}.");
             }
 
             _lastProcessedOverlaySeq = 0;
@@ -211,6 +224,11 @@ public sealed class SessionOrchestrator : IDisposable
                 config.Global.RestoreRefreshRateOnExit)
             {
                 _displayService.SetRefreshRate(recovery.OriginalRefreshRateHz);
+            }
+
+            if (recovery is not null && recovery.VrrWasChanged && _vrrProvider.IsSupported)
+            {
+                _vrrProvider.TrySetVrrEnabled(recovery.OriginalVrrEnabled);
             }
 
             _configStore.ClearRecoveryState();
@@ -267,6 +285,23 @@ public sealed class SessionOrchestrator : IDisposable
             if (!_nativeEngine.UpdateActiveConfig(rationalFps, updatedProfile.PacingMode, flags))
             {
                 return false;
+            }
+
+            if (_vrrProvider.IsSupported)
+            {
+                bool desiredVrr = (updatedProfile.SyncStrategy == SyncStrategy.Vrr);
+                bool currentVrr = _vrrProvider.IsVrrEnabled();
+                if (currentVrr != desiredVrr)
+                {
+                    RecoveryState? recovery = _configStore.LoadRecoveryState();
+                    if (recovery is not null && !recovery.VrrWasChanged)
+                    {
+                        recovery.OriginalVrrEnabled = currentVrr;
+                        recovery.VrrWasChanged = true;
+                        _configStore.SaveRecoveryStateAtomic(recovery);
+                    }
+                    _vrrProvider.TrySetVrrEnabled(desiredVrr);
+                }
             }
 
             _activeHzLabel = targetHz.HasValue ? $"{targetHz.Value}Hz" : "VRR";
