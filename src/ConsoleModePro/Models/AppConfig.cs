@@ -9,6 +9,7 @@ public sealed class GlobalSettings
     public bool EnableInGameOverlay { get; set; } = true;
     public string OptiScalerLibraryDirectory { get; set; } = string.Empty;
     public string Fsr4OverrideLibraryDirectory { get; set; } = string.Empty;
+    public Fsr4GpuTier PreferredFsr4GpuTier { get; set; } = Fsr4GpuTier.Rx6000;
     public SyncStrategy DefaultSyncStrategy { get; set; } = SyncStrategy.FixedIntegerRefresh;
     public int QuickActivateDelaySeconds { get; set; } = 5;
 }

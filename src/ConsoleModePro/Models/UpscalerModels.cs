@@ -24,6 +24,23 @@ public sealed record GameUpscalerInspection(
 
 public sealed record UpscalerActionResult(bool Succeeded, string Message);
 
+public enum Fsr4GpuTier
+{
+    Rx6000 = 0,
+    Rx7000 = 1,
+    Rdna2Igpu = 2,
+    Rdna3Igpu = 3
+}
+
+public sealed record UpscalerDownloadProgress(string Stage, int Percent, string Detail);
+
+public sealed record UpscalerDownloadResult(
+    bool Succeeded,
+    string InstalledDirectory,
+    string VersionTag,
+    string SourceName,
+    string Message);
+
 public sealed class UpscalerManagedFileEntry
 {
     public string RelativePath { get; set; } = string.Empty;

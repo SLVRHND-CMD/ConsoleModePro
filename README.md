@@ -76,11 +76,11 @@ Under **Built-In Smooth Frames & Sharpening**, every DX11 or DX12 game can optio
 
 ---
 
-## FSR 4 & Upscaler Boost (Optional — RX 6000 / RDNA 2)
+## FSR 4 & Upscaler Boost (Optional — RX 6000 / RX 7000 / RDNA)
 
-In **App Settings / FSR 4 & Upscaler Boost**, you can point `ConsoleModePro.exe` to your own local **OptiScaler** folder and **FSR 4 shader overrides** folder (including `exact`, `lossy`, `4.1.2l-exact`, and `4.1.2l-lossy` presets for RDNA 2 GPUs such as the Radeon RX 6600).
+In **FSR 4 & Upscaler Boost**, choose your AMD GPU tier (**RX 6000**, **RX 7000**, **RDNA 2 iGPU**, or **RDNA 3 iGPU**) and click **Download OptiScaler & FSR 4 Files** — ConsoleMode Pro automatically fetches the official upstream releases from GitHub, verifies SHA-256 checksums, unpacks them into `%AppData%\ConsoleModePro\Upscalers\`, and wires them up for you (or you can still browse manual folders).
 
-- Safely deploys `dxgi.dll` + default `OptiScaler.ini` and `amd_fidelityfx_upscaler_dx12.dll` into single-player game folders (while automatically detecting read-only Windows `System32\amdxcffx64.dll` FSR 4 driver readiness).
+- Safely deploys `dxgi.dll` + default `OptiScaler.ini` and `amd_fidelityfx_upscaler_dx12.dll` (`exact`, `lossy`, `4.1.2l-exact`, and `4.1.2l-lossy`) into single-player game folders (while automatically detecting read-only Windows `System32\amdxcffx64.dll` FSR 4 driver readiness).
 - Automatically blocks deployment if common online anti-cheat files/folders are detected.
 - Saves `.cmpro.orig` backups and a SHA-256 `.consolemode-upscaler-manifest.json` so **Restore Original Files** puts the game directory back cleanly in one click.
 
@@ -88,10 +88,10 @@ In **App Settings / FSR 4 & Upscaler Boost**, you can point `ConsoleModePro.exe`
 
 ## Credits & Third-Party Ecosystem
 
-External community upscalers and shader overrides are **not bundled** inside `ConsoleModePro` releases (download them from upstream and point ConsoleMode Pro to their folders):
+External community upscalers and shader overrides are **not bundled** inside `ConsoleModePro` releases (the app downloads them on demand from upstream GitHub releases with SHA-256 verification, or uses local folders you select):
 
 - [**OptiScaler**](https://github.com/optiscaler/OptiScaler) & [**OptiScaler-BC250**](https://github.com/tuncer-scout24/OptiScaler-BC250) (GPL-3.0)
-- [**zgauthier2000/fsr4-shader-performance-overrides**](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) (`r2` / `4.1.2l` RX 6000 `amdxcffx64.dll` overrides)
+- [**zgauthier2000/fsr4-shader-performance-overrides**](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) (`r2` / `4.1.2l` `amd_fidelityfx_upscaler_dx12.dll` overrides)
 - [**Rayekkk/FSR4Injector**](https://github.com/Rayekkk/FSR4Injector) (deployment & rollback workflow reference)
 
 See [NOTICE.md](./NOTICE.md) for complete third-party license details (including Dear ImGui and MinHook).

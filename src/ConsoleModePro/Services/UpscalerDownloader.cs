@@ -1,0 +1,969 @@
+using System.Diagnostics;
+using System.IO;
+using System.IO.Compression;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text.Json;
+using ConsoleModePro.Models;
+using ConsoleModePro.Services.Interfaces;
+
+namespace ConsoleModePro.Services;
+
+public sealed class UpscalerDownloader : IUpscalerDownloader
+{
+    public delegate Task<bool> SevenZipExtractFunc(
+        string archivePath,
+        string destinationDirectory,
+        CancellationToken cancellationToken);
+
+    private const string OfficialOptiScalerLatestUrl = "https://api.github.com/repos/optiscaler/OptiScaler/releases/latest";
+    private const string Bc250OptiScalerReleasesUrl = "https://api.github.com/repos/tuncer-scout24/OptiScaler-BC250/releases?per_page=10";
+    private const string Fsr4OverridesLatestUrl = "https://api.github.com/repos/zgauthier2000/fsr4-shader-performance-overrides/releases/latest";
+
+    private static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    };
+
+    private readonly IAppLogger _logger;
+    private readonly HttpClient _httpClient;
+    private readonly SevenZipExtractFunc _sevenZipExtractor;
+    private readonly Func<bool> _canExtractSevenZip;
+
+    public UpscalerDownloader(
+        IAppLogger? logger = null,
+        HttpClient? httpClient = null,
+        SevenZipExtractFunc? sevenZipExtractor = null,
+        Func<bool>? canExtractSevenZip = null)
+    {
+        _logger = logger ?? NullAppLogger.Instance;
+        _httpClient = httpClient ?? CreateDefaultHttpClient();
+        _sevenZipExtractor = sevenZipExtractor ?? TryExtractSevenZipDefaultAsync;
+        _canExtractSevenZip = canExtractSevenZip ?? CanExtractSevenZipOnSystem;
+    }
+
+    public static bool IsAllowedDownloadUri(Uri? uri)
+    {
+        return uri is not null &&
+               string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+               !string.IsNullOrWhiteSpace(uri.Host) &&
+               AllowedHosts.Contains(uri.Host);
+    }
+
+    public static string? ParseChecksumForFile(string checksumText, string assetFileName)
+    {
+        if (string.IsNullOrWhiteSpace(checksumText) || string.IsNullOrWhiteSpace(assetFileName))
+        {
+            return null;
+        }
+
+        string[] lines = checksumText
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        if (lines.Length == 0)
+        {
+            return null;
+        }
+
+        foreach (string line in lines)
+        {
+            if (TryParseHashAndName(line, out string hash, out string? entryName) &&
+                !string.IsNullOrWhiteSpace(entryName))
+            {
+                string cleaned = entryName.TrimStart('*').Trim();
+                string fileOnly = Path.GetFileName(cleaned.Replace('\\', '/'));
+                if (string.Equals(cleaned, assetFileName, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(fileOnly, assetFileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return hash;
+                }
+            }
+        }
+
+        if (lines.Length == 1 &&
+            TryParseHashAndName(lines[0], out string singleHash, out string? singleName) &&
+            string.IsNullOrWhiteSpace(singleName))
+        {
+            return singleHash;
+        }
+
+        return null;
+    }
+
+    public static void ExtractZipSafely(string zipPath, string destinationDirectory)
+    {
+        Directory.CreateDirectory(destinationDirectory);
+        string destFull = Path.GetFullPath(destinationDirectory);
+        string destPrefix = destFull.EndsWith(Path.DirectorySeparatorChar)
+            ? destFull
+            : destFull + Path.DirectorySeparatorChar;
+
+        using ZipArchive archive = ZipFile.OpenRead(zipPath);
+        foreach (ZipArchiveEntry entry in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(entry.FullName))
+            {
+                continue;
+            }
+
+            string normalizedRel = entry.FullName
+                .Replace('/', Path.DirectorySeparatorChar)
+                .Replace('\\', Path.DirectorySeparatorChar);
+            string targetFull = Path.GetFullPath(Path.Combine(destFull, normalizedRel));
+
+            if (!targetFull.StartsWith(destPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidDataException($"Blocked unsafe zip entry path: '{entry.FullName}'.");
+            }
+
+            if (entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\'))
+            {
+                Directory.CreateDirectory(targetFull);
+                continue;
+            }
+
+            string? parent = Path.GetDirectoryName(targetFull);
+            if (!string.IsNullOrEmpty(parent))
+            {
+                Directory.CreateDirectory(parent);
+            }
+
+            entry.ExtractToFile(targetFull, overwrite: true);
+        }
+    }
+
+    public async Task<UpscalerDownloadResult> DownloadOptiScalerAsync(
+        string baseDirectory,
+        IProgress<UpscalerDownloadProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            return new UpscalerDownloadResult(false, string.Empty, string.Empty, string.Empty, "App data folder path is empty.");
+        }
+
+        string upscalersRoot = Path.Combine(baseDirectory, "Upscalers");
+        Directory.CreateDirectory(upscalersRoot);
+
+        string targetDir = Path.Combine(upscalersRoot, "OptiScaler");
+        string stagingDir = Path.Combine(upscalersRoot, $"OptiScaler.staging-{Guid.NewGuid():N}");
+        string tempArchive = Path.Combine(Path.GetTempPath(), $"cmpro-optiscaler-{Guid.NewGuid():N}.tmp");
+
+        try
+        {
+            // 1. Try official optiscaler/OptiScaler latest release (.zip preferred, or .7z if system has 7z/modern tar)
+            progress?.Report(new UpscalerDownloadProgress("OptiScaler", 5, "Checking latest OptiScaler release on GitHub..."));
+            string? officialFailureReason = null;
+
+            try
+            {
+                string releaseJson = await FetchTextAsync(OfficialOptiScalerLatestUrl, acceptJson: true, cancellationToken).ConfigureAwait(false);
+                using JsonDocument doc = JsonDocument.Parse(releaseJson);
+                if (TryExtractOptiScalerFromReleaseElement(
+                        doc.RootElement,
+                        preferZipOnly: false,
+                        out string tag,
+                        out string assetName,
+                        out string assetUrl,
+                        out string? shaUrl))
+                {
+                    bool isZip = assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
+                    bool is7z = assetName.EndsWith(".7z", StringComparison.OrdinalIgnoreCase);
+
+                    if (isZip || (is7z && _canExtractSevenZip()))
+                    {
+                        await DownloadFileAsync(assetUrl, tempArchive, "OptiScaler", 10, 75, progress, cancellationToken)
+                            .ConfigureAwait(false);
+
+                        if (!string.IsNullOrWhiteSpace(shaUrl))
+                        {
+                            progress?.Report(new UpscalerDownloadProgress("OptiScaler", 78, "Verifying OptiScaler checksum..."));
+                            string shaText = await FetchTextAsync(shaUrl, acceptJson: false, cancellationToken).ConfigureAwait(false);
+                            string? expected = ParseChecksumForFile(shaText, assetName);
+                            if (!string.IsNullOrEmpty(expected) && !VerifyFileSha256(tempArchive, expected))
+                            {
+                                return new UpscalerDownloadResult(
+                                    false,
+                                    string.Empty,
+                                    tag,
+                                    "optiscaler/OptiScaler",
+                                    $"Downloaded '{assetName}' failed SHA-256 checksum verification.");
+                            }
+                        }
+
+                        progress?.Report(new UpscalerDownloadProgress("OptiScaler", 85, $"Extracting {assetName}..."));
+                        ResetDirectory(stagingDir);
+
+                        bool extracted = false;
+                        if (isZip)
+                        {
+                            ExtractZipSafely(tempArchive, stagingDir);
+                            extracted = true;
+                        }
+                        else
+                        {
+                            extracted = await _sevenZipExtractor(tempArchive, stagingDir, cancellationToken).ConfigureAwait(false);
+                        }
+
+                        if (extracted)
+                        {
+                            string? payloadRoot = ResolveOptiScalerPayloadDirectory(stagingDir);
+                            if (payloadRoot is not null)
+                            {
+                                SwapDirectoryAtomically(payloadRoot, targetDir);
+                                progress?.Report(new UpscalerDownloadProgress("OptiScaler", 100, $"Installed OptiScaler {tag}."));
+                                _logger.Info("Upscaler", $"Downloaded official OptiScaler {tag} to '{targetDir}'.");
+                                return new UpscalerDownloadResult(
+                                    true,
+                                    targetDir,
+                                    tag,
+                                    "optiscaler/OptiScaler",
+                                    $"Downloaded OptiScaler {tag}.");
+                            }
+
+                            officialFailureReason = "Official archive did not contain OptiScaler.dll or dxgi.dll.";
+                        }
+                        else
+                        {
+                            officialFailureReason = "System extractor could not unpack .7z archive; trying ZIP mirror...";
+                        }
+                    }
+                    else
+                    {
+                        officialFailureReason = "Official OptiScaler release uses .7z and no 7-Zip extractor was found; trying ZIP build...";
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                officialFailureReason = ex.Message;
+                _logger.Warn("Upscaler", $"Official OptiScaler check fell back to ZIP release: {ex.Message}");
+            }
+
+            // 2. Fallback: ZIP release from OptiScaler-BC250 (no extra tools required)
+            progress?.Report(new UpscalerDownloadProgress("OptiScaler", 25, officialFailureReason ?? "Fetching OptiScaler ZIP release..."));
+            string bc250Json = await FetchTextAsync(Bc250OptiScalerReleasesUrl, acceptJson: true, cancellationToken).ConfigureAwait(false);
+            using JsonDocument bcDoc = JsonDocument.Parse(bc250Json);
+
+            string? fallbackTag = null;
+            string? fallbackName = null;
+            string? fallbackUrl = null;
+            string? fallbackShaUrl = null;
+
+            if (bcDoc.RootElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement release in bcDoc.RootElement.EnumerateArray())
+                {
+                    if (TryExtractOptiScalerFromReleaseElement(
+                            release,
+                            preferZipOnly: true,
+                            out string tag,
+                            out string name,
+                            out string url,
+                            out string? sha))
+                    {
+                        fallbackTag = tag;
+                        fallbackName = name;
+                        fallbackUrl = url;
+                        fallbackShaUrl = sha;
+                        break;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(fallbackUrl) || string.IsNullOrWhiteSpace(fallbackName))
+            {
+                return new UpscalerDownloadResult(
+                    false,
+                    string.Empty,
+                    string.Empty,
+                    string.Empty,
+                    "Could not find an extractable OptiScaler release archive on GitHub.");
+            }
+
+            await DownloadFileAsync(fallbackUrl, tempArchive, "OptiScaler", 35, 78, progress, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(fallbackShaUrl))
+            {
+                progress?.Report(new UpscalerDownloadProgress("OptiScaler", 82, $"Verifying SHA-256 for {fallbackName}..."));
+                string shaText = await FetchTextAsync(fallbackShaUrl, acceptJson: false, cancellationToken).ConfigureAwait(false);
+                string? expected = ParseChecksumForFile(shaText, fallbackName);
+                if (string.IsNullOrEmpty(expected))
+                {
+                    return new UpscalerDownloadResult(
+                        false,
+                        string.Empty,
+                        fallbackTag ?? string.Empty,
+                        "tuncer-scout24/OptiScaler-BC250",
+                        $"SHA-256 entry for '{fallbackName}' could not be parsed.");
+                }
+
+                if (!VerifyFileSha256(tempArchive, expected))
+                {
+                    return new UpscalerDownloadResult(
+                        false,
+                        string.Empty,
+                        fallbackTag ?? string.Empty,
+                        "tuncer-scout24/OptiScaler-BC250",
+                        $"Downloaded '{fallbackName}' failed SHA-256 checksum verification.");
+                }
+            }
+
+            progress?.Report(new UpscalerDownloadProgress("OptiScaler", 90, $"Extracting {fallbackName}..."));
+            ResetDirectory(stagingDir);
+            ExtractZipSafely(tempArchive, stagingDir);
+
+            string? fallbackPayload = ResolveOptiScalerPayloadDirectory(stagingDir);
+            if (fallbackPayload is null)
+            {
+                return new UpscalerDownloadResult(
+                    false,
+                    string.Empty,
+                    fallbackTag ?? string.Empty,
+                    "tuncer-scout24/OptiScaler-BC250",
+                    "Downloaded ZIP did not contain OptiScaler.dll or dxgi.dll.");
+            }
+
+            SwapDirectoryAtomically(fallbackPayload, targetDir);
+            progress?.Report(new UpscalerDownloadProgress("OptiScaler", 100, $"Installed OptiScaler {fallbackTag}."));
+            _logger.Info("Upscaler", $"Downloaded OptiScaler ({fallbackTag}) from OptiScaler-BC250 to '{targetDir}'.");
+
+            return new UpscalerDownloadResult(
+                true,
+                targetDir,
+                fallbackTag ?? string.Empty,
+                "tuncer-scout24/OptiScaler-BC250",
+                $"Downloaded OptiScaler {fallbackTag}.");
+        }
+        catch (OperationCanceledException)
+        {
+            return new UpscalerDownloadResult(false, string.Empty, string.Empty, string.Empty, "OptiScaler download canceled.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Upscaler", "OptiScaler download failed.", ex);
+            return new UpscalerDownloadResult(false, string.Empty, string.Empty, string.Empty, $"OptiScaler download failed: {ex.Message}");
+        }
+        finally
+        {
+            TryDeleteFile(tempArchive);
+            TryDeleteDirectory(stagingDir);
+        }
+    }
+
+    public async Task<UpscalerDownloadResult> DownloadFsr4OverridesAsync(
+        string baseDirectory,
+        Fsr4GpuTier gpuTier,
+        IProgress<UpscalerDownloadProgress>? progress = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(baseDirectory))
+        {
+            return new UpscalerDownloadResult(false, string.Empty, string.Empty, string.Empty, "App data folder path is empty.");
+        }
+
+        string upscalersRoot = Path.Combine(baseDirectory, "Upscalers");
+        Directory.CreateDirectory(upscalersRoot);
+
+        string targetDir = Path.Combine(upscalersRoot, $"FSR4Overrides-{gpuTier}");
+        string stagingDir = Path.Combine(upscalersRoot, $"FSR4Overrides-{gpuTier}.staging-{Guid.NewGuid():N}");
+        string tempArchive = Path.Combine(Path.GetTempPath(), $"cmpro-fsr4-{Guid.NewGuid():N}.zip");
+
+        try
+        {
+            progress?.Report(new UpscalerDownloadProgress("FSR 4 Overrides", 5, "Checking latest FSR 4 shader overrides on GitHub..."));
+            string releaseJson = await FetchTextAsync(Fsr4OverridesLatestUrl, acceptJson: true, cancellationToken).ConfigureAwait(false);
+            using JsonDocument doc = JsonDocument.Parse(releaseJson);
+            JsonElement root = doc.RootElement;
+
+            string tag = root.TryGetProperty("tag_name", out JsonElement tagEl)
+                ? tagEl.GetString() ?? string.Empty
+                : string.Empty;
+
+            string? zipName = null;
+            string? zipUrl = null;
+            string? shaSumsUrl = null;
+
+            if (root.TryGetProperty("assets", out JsonElement assetsEl) && assetsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement asset in assetsEl.EnumerateArray())
+                {
+                    string name = asset.TryGetProperty("name", out JsonElement nEl) ? nEl.GetString() ?? string.Empty : string.Empty;
+                    string url = asset.TryGetProperty("browser_download_url", out JsonElement uEl) ? uEl.GetString() ?? string.Empty : string.Empty;
+                    if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(name, "SHA256SUMS", StringComparison.OrdinalIgnoreCase))
+                    {
+                        shaSumsUrl = url;
+                        continue;
+                    }
+
+                    if (MatchesFsr4TierZipAsset(name, gpuTier))
+                    {
+                        zipName = name;
+                        zipUrl = url;
+                    }
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(zipName) || string.IsNullOrWhiteSpace(zipUrl))
+            {
+                return new UpscalerDownloadResult(
+                    false,
+                    string.Empty,
+                    tag,
+                    "zgauthier2000/fsr4-shader-performance-overrides",
+                    $"Could not find a matching ZIP asset for {gpuTier} in release '{tag}'.");
+            }
+
+            await DownloadFileAsync(zipUrl, tempArchive, "FSR 4 Overrides", 10, 75, progress, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(shaSumsUrl))
+            {
+                progress?.Report(new UpscalerDownloadProgress("FSR 4 Overrides", 80, $"Verifying SHA-256 for {zipName}..."));
+                string shaText = await FetchTextAsync(shaSumsUrl, acceptJson: false, cancellationToken).ConfigureAwait(false);
+                string? expected = ParseChecksumForFile(shaText, zipName);
+                if (string.IsNullOrEmpty(expected))
+                {
+                    return new UpscalerDownloadResult(
+                        false,
+                        string.Empty,
+                        tag,
+                        "zgauthier2000/fsr4-shader-performance-overrides",
+                        $"SHA256SUMS did not list a checksum for '{zipName}'.");
+                }
+
+                if (!VerifyFileSha256(tempArchive, expected))
+                {
+                    return new UpscalerDownloadResult(
+                        false,
+                        string.Empty,
+                        tag,
+                        "zgauthier2000/fsr4-shader-performance-overrides",
+                        $"Downloaded '{zipName}' failed SHA-256 checksum verification.");
+                }
+            }
+
+            progress?.Report(new UpscalerDownloadProgress("FSR 4 Overrides", 90, $"Extracting {zipName}..."));
+            ResetDirectory(stagingDir);
+            ExtractZipSafely(tempArchive, stagingDir);
+
+            bool hasOverrideDll = EnumerateFilesBounded(stagingDir, 3)
+                .Any(p => string.Equals(Path.GetFileName(p), UpscalerManager.FidelityFxUpscalerDllName, StringComparison.OrdinalIgnoreCase));
+            if (!hasOverrideDll)
+            {
+                return new UpscalerDownloadResult(
+                    false,
+                    string.Empty,
+                    tag,
+                    "zgauthier2000/fsr4-shader-performance-overrides",
+                    $"Extracted archive '{zipName}' did not contain {UpscalerManager.FidelityFxUpscalerDllName}.");
+            }
+
+            SwapDirectoryAtomically(stagingDir, targetDir);
+            progress?.Report(new UpscalerDownloadProgress("FSR 4 Overrides", 100, $"Installed FSR 4 overrides ({tag})."));
+            _logger.Info("Upscaler", $"Downloaded FSR 4 overrides ({tag}, {gpuTier}) to '{targetDir}'.");
+
+            return new UpscalerDownloadResult(
+                true,
+                targetDir,
+                tag,
+                "zgauthier2000/fsr4-shader-performance-overrides",
+                $"Downloaded FSR 4 overrides ({tag}).");
+        }
+        catch (OperationCanceledException)
+        {
+            return new UpscalerDownloadResult(false, string.Empty, string.Empty, string.Empty, "FSR 4 overrides download canceled.");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Upscaler", "FSR 4 overrides download failed.", ex);
+            return new UpscalerDownloadResult(
+                false,
+                string.Empty,
+                string.Empty,
+                "zgauthier2000/fsr4-shader-performance-overrides",
+                $"FSR 4 overrides download failed: {ex.Message}");
+        }
+        finally
+        {
+            TryDeleteFile(tempArchive);
+            TryDeleteDirectory(stagingDir);
+        }
+    }
+
+    private async Task<string> FetchTextAsync(string url, bool acceptJson, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsAllowedDownloadUri(uri))
+        {
+            throw new InvalidOperationException($"Blocked non-GitHub URL: '{url}'.");
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        req.Headers.UserAgent.ParseAdd("ConsoleModePro/1.0");
+        if (acceptJson)
+        {
+            req.Headers.Accept.ParseAdd("application/vnd.github+json");
+        }
+
+        using HttpResponseMessage resp = await _httpClient.SendAsync(req, ct).ConfigureAwait(false);
+        if (resp.RequestMessage?.RequestUri is Uri finalUri && !IsAllowedDownloadUri(finalUri))
+        {
+            throw new InvalidOperationException($"Redirected to untrusted host: '{finalUri}'.");
+        }
+
+        resp.EnsureSuccessStatusCode();
+        return await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task DownloadFileAsync(
+        string url,
+        string destinationFilePath,
+        string stage,
+        int startPct,
+        int endPct,
+        IProgress<UpscalerDownloadProgress>? progress,
+        CancellationToken ct)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsAllowedDownloadUri(uri))
+        {
+            throw new InvalidOperationException($"Blocked download URL: '{url}'.");
+        }
+
+        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+        req.Headers.UserAgent.ParseAdd("ConsoleModePro/1.0");
+
+        using HttpResponseMessage resp = await _httpClient
+            .SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+
+        if (resp.RequestMessage?.RequestUri is Uri finalUri && !IsAllowedDownloadUri(finalUri))
+        {
+            throw new InvalidOperationException($"Redirected to untrusted download host: '{finalUri}'.");
+        }
+
+        resp.EnsureSuccessStatusCode();
+
+        long? totalBytes = resp.Content.Headers.ContentLength;
+        await using Stream src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        await using FileStream dst = new(destinationFilePath, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+
+        byte[] buffer = new byte[81920];
+        long downloaded = 0;
+        int lastPct = startPct;
+
+        progress?.Report(new UpscalerDownloadProgress(stage, startPct, "Downloading release archive..."));
+
+        int read;
+        while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            downloaded += read;
+
+            if (totalBytes is > 0)
+            {
+                double frac = Math.Clamp((double)downloaded / totalBytes.Value, 0.0, 1.0);
+                int pct = startPct + (int)Math.Round(frac * (endPct - startPct));
+                if (pct > lastPct)
+                {
+                    lastPct = pct;
+                    double mbDone = downloaded / (1024.0 * 1024.0);
+                    double mbTotal = totalBytes.Value / (1024.0 * 1024.0);
+                    progress?.Report(new UpscalerDownloadProgress(stage, pct, $"Downloading ({mbDone:0.0} / {mbTotal:0.0} MB)..."));
+                }
+            }
+        }
+    }
+
+    private static bool TryExtractOptiScalerFromReleaseElement(
+        JsonElement release,
+        bool preferZipOnly,
+        out string tag,
+        out string chosenName,
+        out string chosenUrl,
+        out string? shaUrl)
+    {
+        tag = release.TryGetProperty("tag_name", out JsonElement tagEl) ? tagEl.GetString() ?? string.Empty : string.Empty;
+        chosenName = string.Empty;
+        chosenUrl = string.Empty;
+        shaUrl = null;
+
+        if (!release.TryGetProperty("assets", out JsonElement assetsEl) || assetsEl.ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        string? zipName = null;
+        string? zipUrl = null;
+        string? sevenZipName = null;
+        string? sevenZipUrl = null;
+        Dictionary<string, string> shaMap = new(StringComparer.OrdinalIgnoreCase);
+
+        foreach (JsonElement asset in assetsEl.EnumerateArray())
+        {
+            string name = asset.TryGetProperty("name", out JsonElement nEl) ? nEl.GetString() ?? string.Empty : string.Empty;
+            string url = asset.TryGetProperty("browser_download_url", out JsonElement uEl) ? uEl.GetString() ?? string.Empty : string.Empty;
+            if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(url))
+            {
+                continue;
+            }
+
+            if (name.EndsWith(".sha256", StringComparison.OrdinalIgnoreCase))
+            {
+                shaMap[name] = url;
+            }
+            else if (name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) &&
+                     name.Contains("optiscaler", StringComparison.OrdinalIgnoreCase) &&
+                     zipUrl is null)
+            {
+                zipName = name;
+                zipUrl = url;
+            }
+            else if (!preferZipOnly &&
+                     name.EndsWith(".7z", StringComparison.OrdinalIgnoreCase) &&
+                     name.Contains("optiscaler", StringComparison.OrdinalIgnoreCase) &&
+                     sevenZipUrl is null)
+            {
+                sevenZipName = name;
+                sevenZipUrl = url;
+            }
+        }
+
+        if (zipUrl is not null && zipName is not null)
+        {
+            chosenName = zipName;
+            chosenUrl = zipUrl;
+            shaMap.TryGetValue(zipName + ".sha256", out shaUrl);
+            return true;
+        }
+
+        if (!preferZipOnly && sevenZipUrl is not null && sevenZipName is not null)
+        {
+            chosenName = sevenZipName;
+            chosenUrl = sevenZipUrl;
+            shaMap.TryGetValue(sevenZipName + ".sha256", out shaUrl);
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool MatchesFsr4TierZipAsset(string assetName, Fsr4GpuTier tier)
+    {
+        if (!assetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return tier switch
+        {
+            Fsr4GpuTier.Rx6000 => assetName.Contains("rx6000", StringComparison.OrdinalIgnoreCase),
+            Fsr4GpuTier.Rx7000 => assetName.Contains("rx7000", StringComparison.OrdinalIgnoreCase),
+            Fsr4GpuTier.Rdna2Igpu => assetName.Contains("igpu", StringComparison.OrdinalIgnoreCase) &&
+                                     assetName.Contains("rdna2", StringComparison.OrdinalIgnoreCase),
+            Fsr4GpuTier.Rdna3Igpu => assetName.Contains("igpu", StringComparison.OrdinalIgnoreCase) &&
+                                     assetName.Contains("rdna3", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+    }
+
+    private static string? ResolveOptiScalerPayloadDirectory(string stagingDir)
+    {
+        List<string> matches = EnumerateFilesBounded(stagingDir, 3)
+            .Where(p => string.Equals(Path.GetFileName(p), "OptiScaler.dll", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(Path.GetFileName(p), "dxgi.dll", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p.Length)
+            .ToList();
+
+        if (matches.Count == 0)
+        {
+            return null;
+        }
+
+        return Path.GetDirectoryName(matches[0]);
+    }
+
+    private static bool TryParseHashAndName(string line, out string hash, out string? name)
+    {
+        hash = string.Empty;
+        name = null;
+
+        string trimmed = line.Trim();
+        if (trimmed.Length < 64)
+        {
+            return false;
+        }
+
+        string prefix = trimmed[..64];
+        if (!IsHex64(prefix))
+        {
+            return false;
+        }
+
+        if (trimmed.Length == 64)
+        {
+            hash = prefix.ToLowerInvariant();
+            return true;
+        }
+
+        if (!char.IsWhiteSpace(trimmed[64]))
+        {
+            return false;
+        }
+
+        hash = prefix.ToLowerInvariant();
+        string rest = trimmed[64..].Trim();
+        name = string.IsNullOrEmpty(rest) ? null : rest;
+        return true;
+    }
+
+    private static bool IsHex64(string value)
+    {
+        if (value.Length != 64)
+        {
+            return false;
+        }
+
+        foreach (char c in value)
+        {
+            bool isHex = (c >= '0' && c <= '9') ||
+                         (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+            if (!isHex)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool VerifyFileSha256(string filePath, string expectedHex)
+    {
+        using FileStream stream = File.OpenRead(filePath);
+        byte[] hash = SHA256.HashData(stream);
+        string actual = Convert.ToHexString(hash);
+        return string.Equals(actual, expectedHex, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static HttpClient CreateDefaultHttpClient() => new() { Timeout = TimeSpan.FromMinutes(10) };
+
+    private static bool CanExtractSevenZipOnSystem() => FindSevenZipOrTarTool() is not null;
+
+    private static async Task<bool> TryExtractSevenZipDefaultAsync(
+        string archivePath,
+        string destinationDirectory,
+        CancellationToken cancellationToken)
+    {
+        (string exePath, bool isTar)? tool = FindSevenZipOrTarTool();
+        if (!tool.HasValue)
+        {
+            return false;
+        }
+
+        Directory.CreateDirectory(destinationDirectory);
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = tool.Value.exePath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+
+        if (tool.Value.isTar)
+        {
+            psi.ArgumentList.Add("-xf");
+            psi.ArgumentList.Add(archivePath);
+            psi.ArgumentList.Add("-C");
+            psi.ArgumentList.Add(destinationDirectory);
+        }
+        else
+        {
+            psi.ArgumentList.Add("x");
+            psi.ArgumentList.Add(archivePath);
+            psi.ArgumentList.Add($"-o{destinationDirectory}");
+            psi.ArgumentList.Add("-y");
+        }
+
+        using Process? proc = Process.Start(psi);
+        if (proc is null)
+        {
+            return false;
+        }
+
+        await proc.WaitForExitAsync(cancellationToken).ConfigureAwait(false);
+        return proc.ExitCode == 0;
+    }
+
+    private static (string ExePath, bool IsTar)? FindSevenZipOrTarTool()
+    {
+        string[] fixed7z =
+        [
+            @"C:\Program Files\7-Zip\7z.exe",
+            @"C:\Program Files (x86)\7-Zip\7z.exe"
+        ];
+        foreach (string p in fixed7z)
+        {
+            if (File.Exists(p))
+            {
+                return (p, false);
+            }
+        }
+
+        string pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
+        foreach (string dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            foreach (string exe in new[] { "7z.exe", "7za.exe", "7z" })
+            {
+                string full = Path.Combine(dir, exe);
+                if (File.Exists(full))
+                {
+                    return (full, false);
+                }
+            }
+        }
+
+        // Windows 11 23H2+ (build 22631) includes libarchive bsdtar supporting .7z
+        if (OperatingSystem.IsWindows() && Environment.OSVersion.Version.Build >= 22631)
+        {
+            string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            string tar = Path.Combine(sysDir, "tar.exe");
+            if (File.Exists(tar))
+            {
+                return (tar, true);
+            }
+        }
+
+        return null;
+    }
+
+    private static void SwapDirectoryAtomically(string sourceDir, string targetDir)
+    {
+        string backupOld = $"{targetDir}.old-{Guid.NewGuid():N}";
+        bool movedOld = false;
+
+        try
+        {
+            if (Directory.Exists(targetDir))
+            {
+                Directory.Move(targetDir, backupOld);
+                movedOld = true;
+            }
+
+            Directory.Move(sourceDir, targetDir);
+            movedOld = false;
+            TryDeleteDirectory(backupOld);
+        }
+        catch
+        {
+            if (movedOld && Directory.Exists(backupOld) && !Directory.Exists(targetDir))
+            {
+                try
+                {
+                    Directory.Move(backupOld, targetDir);
+                }
+                catch
+                {
+                    // Best-effort rollback.
+                }
+            }
+            throw;
+        }
+    }
+
+    private static IEnumerable<string> EnumerateFilesBounded(string rootDir, int maxDepth)
+    {
+        var stack = new Stack<(string Dir, int Depth)>();
+        stack.Push((rootDir, 0));
+
+        while (stack.Count > 0)
+        {
+            (string currentDir, int depth) = stack.Pop();
+            string[] files = [];
+            try
+            {
+                files = Directory.GetFiles(currentDir);
+            }
+            catch
+            {
+                // Skip unreadable folders cleanly.
+            }
+
+            foreach (string file in files)
+            {
+                yield return file;
+            }
+
+            if (depth >= maxDepth)
+            {
+                continue;
+            }
+
+            string[] subDirs = [];
+            try
+            {
+                subDirs = Directory.GetDirectories(currentDir);
+            }
+            catch
+            {
+                // Skip unreadable folders cleanly.
+            }
+
+            foreach (string sub in subDirs)
+            {
+                stack.Push((sub, depth + 1));
+            }
+        }
+    }
+
+    private static void ResetDirectory(string path)
+    {
+        TryDeleteDirectory(path);
+        Directory.CreateDirectory(path);
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup failure.
+        }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore cleanup failure.
+        }
+    }
+}

@@ -1,0 +1,298 @@
+using System.IO;
+using System.IO.Compression;
+using System.Net;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using ConsoleModePro.Models;
+using ConsoleModePro.Services;
+using Xunit;
+
+namespace ConsoleModePro.Tests;
+
+public sealed class UpscalerDownloaderTests : IDisposable
+{
+    private readonly string _tempRoot;
+
+    public UpscalerDownloaderTests()
+    {
+        _tempRoot = Path.Combine(Path.GetTempPath(), $"cmpro-dl-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempRoot);
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (Directory.Exists(_tempRoot))
+            {
+                Directory.Delete(_tempRoot, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup failure.
+        }
+    }
+
+    private sealed class FakeHttpMessageHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+
+        public FakeHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        {
+            _responder = responder;
+        }
+
+        public List<string> RequestedUrls { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            RequestedUrls.Add(request.RequestUri?.ToString() ?? string.Empty);
+            HttpResponseMessage response = _responder(request);
+            response.RequestMessage ??= request;
+            return Task.FromResult(response);
+        }
+    }
+
+    private static byte[] CreateZipBytes(params (string EntryPath, string Content)[] entries)
+    {
+        using var ms = new MemoryStream();
+        using (var archive = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            foreach ((string entryPath, string content) in entries)
+            {
+                ZipArchiveEntry entry = archive.CreateEntry(entryPath);
+                using Stream s = entry.Open();
+                using var writer = new StreamWriter(s, Encoding.UTF8);
+                writer.Write(content);
+            }
+        }
+        return ms.ToArray();
+    }
+
+    private static string Sha256Hex(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static HttpResponseMessage JsonResponse(string json) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private static HttpResponseMessage BytesResponse(byte[] bytes) =>
+        new(HttpStatusCode.OK) { Content = new ByteArrayContent(bytes) };
+
+    [Theory]
+    [InlineData("https://api.github.com/repos/optiscaler/OptiScaler/releases/latest", true)]
+    [InlineData("https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/v1/a.zip", true)]
+    [InlineData("https://objects.githubusercontent.com/github-production-release-asset/123/a.zip", true)]
+    [InlineData("https://release-assets.githubusercontent.com/a.zip", true)]
+    [InlineData("http://github.com/insecure.zip", false)]
+    [InlineData("https://evil.example.com/a.zip", false)]
+    [InlineData("file:///C:/Windows/System32/calc.exe", false)]
+    public void IsAllowedDownloadUri_EnforcesHttpsAndGitHubHosts(string url, bool expected)
+    {
+        bool actual = Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && UpscalerDownloader.IsAllowedDownloadUri(uri);
+        Assert.Equal(expected, actual);
+    }
+
+    [Fact]
+    public void ParseChecksumForFile_HandlesSha256SumsAndSingleHashFiles()
+    {
+        const string shaSums =
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  fsr4.1.2-cyboman-rx7000-2026-11-22.zip\n" +
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *fsr4.1.2-cyboman-rx6000-2026-11-22.zip\r\n";
+
+        Assert.Equal(
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            UpscalerDownloader.ParseChecksumForFile(shaSums, "fsr4.1.2-cyboman-rx6000-2026-11-22.zip"));
+        Assert.Null(UpscalerDownloader.ParseChecksumForFile(shaSums, "missing.zip"));
+
+        const string singleFile = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC\n";
+        Assert.Equal(
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            UpscalerDownloader.ParseChecksumForFile(singleFile, "OptiScaler_BC250_v1.0.0-beta.1.zip"));
+    }
+
+    [Fact]
+    public void ExtractZipSafely_BlocksZipSlipPathTraversal()
+    {
+        string evilZip = Path.Combine(_tempRoot, "evil.zip");
+        File.WriteAllBytes(evilZip, CreateZipBytes(("../../escaped.dll", "evil")));
+
+        string outDir = Path.Combine(_tempRoot, "extract_out");
+        Assert.Throws<InvalidDataException>(() => UpscalerDownloader.ExtractZipSafely(evilZip, outDir));
+        Assert.False(File.Exists(Path.Combine(_tempRoot, "escaped.dll")));
+    }
+
+    [Theory]
+    [InlineData(Fsr4GpuTier.Rx6000, "fsr4.1.2-cyboman-rx6000-2026-11-22.zip", "RX6000-EXACT", "RX6000-LOSSY")]
+    [InlineData(Fsr4GpuTier.Rx7000, "fsr4.1.2-cyboman-rx7000-2026-11-22.zip", "RX7000-EXACT", "RX7000-LOSSY")]
+    [InlineData(Fsr4GpuTier.Rdna2Igpu, "fsr4.1.2-igpu-cyboman-rdna2-2026-11-22.zip", "RDNA2I-EXACT", "RDNA2I-LOSSY")]
+    [InlineData(Fsr4GpuTier.Rdna3Igpu, "fsr4.1.2-igpu-cyboman-rdna3-2026-11-22.zip", "RDNA3I-EXACT", "RDNA3I-LOSSY")]
+    public async Task DownloadFsr4OverridesAsync_MatchesTier_VerifiesSha256_AndIntegratesWithUpscalerManager(
+        Fsr4GpuTier tier,
+        string expectedAssetName,
+        string exactBytes,
+        string lossyBytes)
+    {
+        byte[] rx6Zip = CreateZipBytes(
+            ("exact/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rx6000 ? exactBytes : "other"),
+            ("lossy/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rx6000 ? lossyBytes : "other"));
+        byte[] rx7Zip = CreateZipBytes(
+            ("exact/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rx7000 ? exactBytes : "other"),
+            ("lossy/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rx7000 ? lossyBytes : "other"));
+        byte[] igpu2Zip = CreateZipBytes(
+            ("exact/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rdna2Igpu ? exactBytes : "other"),
+            ("lossy/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rdna2Igpu ? lossyBytes : "other"));
+        byte[] igpu3Zip = CreateZipBytes(
+            ("exact/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rdna3Igpu ? exactBytes : "other"),
+            ("lossy/" + UpscalerManager.FidelityFxUpscalerDllName, tier == Fsr4GpuTier.Rdna3Igpu ? lossyBytes : "other"));
+
+        string shaSums =
+            $"{Sha256Hex(rx6Zip)}  fsr4.1.2-cyboman-rx6000-2026-11-22.zip\n" +
+            $"{Sha256Hex(rx7Zip)}  fsr4.1.2-cyboman-rx7000-2026-11-22.zip\n" +
+            $"{Sha256Hex(igpu2Zip)}  fsr4.1.2-igpu-cyboman-rdna2-2026-11-22.zip\n" +
+            $"{Sha256Hex(igpu3Zip)}  fsr4.1.2-igpu-cyboman-rdna3-2026-11-22.zip\n";
+
+        const string releaseJson = """
+        {
+          "tag_name": "dll-2026-11-22",
+          "assets": [
+            { "name": "fsr4.1.2-cyboman-rx6000-2026-11-22.zip", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/fsr4.1.2-cyboman-rx6000-2026-11-22.zip" },
+            { "name": "fsr4.1.2-cyboman-rx7000-2026-11-22.zip", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/fsr4.1.2-cyboman-rx7000-2026-11-22.zip" },
+            { "name": "fsr4.1.2-igpu-cyboman-rdna2-2026-11-22.zip", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/fsr4.1.2-igpu-cyboman-rdna2-2026-11-22.zip" },
+            { "name": "fsr4.1.2-igpu-cyboman-rdna3-2026-11-22.zip", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/fsr4.1.2-igpu-cyboman-rdna3-2026-11-22.zip" },
+            { "name": "SHA256SUMS", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/SHA256SUMS" }
+          ]
+        }
+        """;
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            if (url.EndsWith("/releases/latest")) return JsonResponse(releaseJson);
+            if (url.EndsWith("rx6000-2026-11-22.zip")) return BytesResponse(rx6Zip);
+            if (url.EndsWith("rx7000-2026-11-22.zip")) return BytesResponse(rx7Zip);
+            if (url.EndsWith("rdna2-2026-11-22.zip")) return BytesResponse(igpu2Zip);
+            if (url.EndsWith("rdna3-2026-11-22.zip")) return BytesResponse(igpu3Zip);
+            if (url.EndsWith("SHA256SUMS")) return BytesResponse(Encoding.UTF8.GetBytes(shaSums));
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var downloader = new UpscalerDownloader(httpClient: http);
+
+        UpscalerDownloadResult res = await downloader.DownloadFsr4OverridesAsync(_tempRoot, tier);
+
+        Assert.True(res.Succeeded);
+        Assert.Equal("dll-2026-11-22", res.VersionTag);
+        Assert.Contains(handler.RequestedUrls, u => u.EndsWith(expectedAssetName));
+
+        // Verify UpscalerManager immediately resolves exact & lossy presets from downloaded folder
+        var mgr = new UpscalerManager(amdDriverFsr4Probe: () => true);
+        var global = new GlobalSettings { Fsr4OverrideLibraryDirectory = res.InstalledDirectory };
+        string? resolvedLossy = mgr.ResolveOverrideDllPath(
+            new GameProfile { ExeName = "game.exe", Fsr4OverrideVariant = Fsr4OverrideVariant.R2Lossy },
+            global);
+        Assert.NotNull(resolvedLossy);
+        Assert.Equal(lossyBytes, File.ReadAllText(resolvedLossy!));
+    }
+
+    [Fact]
+    public async Task DownloadFsr4OverridesAsync_FailsCleanlyOnChecksumMismatch()
+    {
+        byte[] zipBytes = CreateZipBytes(("exact/" + UpscalerManager.FidelityFxUpscalerDllName, "payload"));
+        const string badShaSums = "0000000000000000000000000000000000000000000000000000000000000000  fsr4.1.2-cyboman-rx6000-2026-11-22.zip\n";
+        const string releaseJson = """
+        {
+          "tag_name": "dll-2026-11-22",
+          "assets": [
+            { "name": "fsr4.1.2-cyboman-rx6000-2026-11-22.zip", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/fsr4.1.2-cyboman-rx6000-2026-11-22.zip" },
+            { "name": "SHA256SUMS", "browser_download_url": "https://github.com/zgauthier2000/fsr4-shader-performance-overrides/releases/download/dll-2026-11-22/SHA256SUMS" }
+          ]
+        }
+        """;
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            if (url.EndsWith("/releases/latest")) return JsonResponse(releaseJson);
+            if (url.EndsWith(".zip")) return BytesResponse(zipBytes);
+            if (url.EndsWith("SHA256SUMS")) return BytesResponse(Encoding.UTF8.GetBytes(badShaSums));
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+        var downloader = new UpscalerDownloader(httpClient: http);
+
+        UpscalerDownloadResult res = await downloader.DownloadFsr4OverridesAsync(_tempRoot, Fsr4GpuTier.Rx6000);
+        Assert.False(res.Succeeded);
+        Assert.Contains("SHA-256", res.Message);
+        Assert.False(Directory.Exists(Path.Combine(_tempRoot, "Upscalers", "FSR4Overrides-Rx6000")));
+    }
+
+    [Fact]
+    public async Task DownloadOptiScalerAsync_UsesOfficial7zWhenSupported_AndFallsBackToBc250ZipWhenNot()
+    {
+        const string officialJson = """
+        {
+          "tag_name": "v0.9.5",
+          "assets": [
+            { "name": "Optiscaler_0.9.5-final.20261116.7z", "browser_download_url": "https://github.com/optiscaler/OptiScaler/releases/download/v0.9.5/Optiscaler_0.9.5-final.20261116.7z" }
+          ]
+        }
+        """;
+
+        byte[] bc250Zip = CreateZipBytes(
+            ("OptiScaler.dll", "BC250-OPTISCALER"),
+            ("OptiScaler.ini", "[Upscalers]\r\nDx12Upscaler=fsr31\r\n"));
+        string bc250Sha = $"{Sha256Hex(bc250Zip)}  OptiScaler_BC250_v1.0.0-beta.1.zip\n";
+        const string bc250Json = """
+        [
+          {
+            "tag_name": "v1.0.0-beta.1",
+            "assets": [
+              { "name": "OptiScaler_BC250_v1.0.0-beta.1.zip", "browser_download_url": "https://github.com/tuncer-scout24/OptiScaler-BC250/releases/download/v1.0.0-beta.1/OptiScaler_BC250_v1.0.0-beta.1.zip" },
+              { "name": "OptiScaler_BC250_v1.0.0-beta.1.zip.sha256", "browser_download_url": "https://github.com/tuncer-scout24/OptiScaler-BC250/releases/download/v1.0.0-beta.1/OptiScaler_BC250_v1.0.0-beta.1.zip.sha256" }
+            ]
+          }
+        ]
+        """;
+
+        var handler = new FakeHttpMessageHandler(req =>
+        {
+            string url = req.RequestUri!.ToString();
+            if (url.Contains("optiscaler/OptiScaler/releases/latest")) return JsonResponse(officialJson);
+            if (url.EndsWith(".7z")) return BytesResponse(Encoding.UTF8.GetBytes("FAKE-7Z-ARCHIVE"));
+            if (url.Contains("OptiScaler-BC250/releases")) return JsonResponse(bc250Json);
+            if (url.EndsWith(".zip.sha256")) return BytesResponse(Encoding.UTF8.GetBytes(bc250Sha));
+            if (url.EndsWith(".zip")) return BytesResponse(bc250Zip);
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var http = new HttpClient(handler);
+
+        // Case A: 7z extraction unavailable -> seamless fallback to OptiScaler-BC250 verified ZIP
+        var dlNo7z = new UpscalerDownloader(httpClient: http, canExtractSevenZip: () => false);
+        UpscalerDownloadResult resFallback = await dlNo7z.DownloadOptiScalerAsync(_tempRoot);
+        Assert.True(resFallback.Succeeded);
+        Assert.Equal("tuncer-scout24/OptiScaler-BC250", resFallback.SourceName);
+        Assert.Equal("BC250-OPTISCALER", File.ReadAllText(Path.Combine(resFallback.InstalledDirectory, "OptiScaler.dll")));
+
+        // Case B: 7z extraction supported -> installs official OptiScaler release directly
+        var dlWith7z = new UpscalerDownloader(
+            httpClient: http,
+            canExtractSevenZip: () => true,
+            sevenZipExtractor: (_, destDir, _) =>
+            {
+                string inner = Path.Combine(destDir, "Optiscaler_0.9.5");
+                Directory.CreateDirectory(inner);
+                File.WriteAllText(Path.Combine(inner, "OptiScaler.dll"), "OFFICIAL-0.9.5");
+                return Task.FromResult(true);
+            });
+
+        UpscalerDownloadResult resOfficial = await dlWith7z.DownloadOptiScalerAsync(_tempRoot);
+        Assert.True(resOfficial.Succeeded);
+        Assert.Equal("optiscaler/OptiScaler", resOfficial.SourceName);
+        Assert.Equal("v0.9.5", resOfficial.VersionTag);
+        Assert.Equal("OFFICIAL-0.9.5", File.ReadAllText(Path.Combine(resOfficial.InstalledDirectory, "OptiScaler.dll")));
+    }
+}

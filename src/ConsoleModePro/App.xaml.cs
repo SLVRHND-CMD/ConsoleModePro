@@ -107,6 +107,7 @@ public partial class App : Application
             _logger,
             new GameLauncher(_logger),
             new UpscalerManager(_logger),
+            new UpscalerDownloader(_logger),
             OpenLogsFolder);
 
         AppConfig config = _configStore.LoadConfig();

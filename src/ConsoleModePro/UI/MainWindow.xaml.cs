@@ -62,6 +62,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _telemetryTimer;
     private readonly IGameLauncher _gameLauncher;
     private readonly IUpscalerManager _upscalerManager;
+    private readonly IUpscalerDownloader _upscalerDownloader;
     private readonly PrerequisiteChecker _preflight;
     private readonly ObservableCollection<PreflightItemViewModel> _preflightItems = [];
     private readonly ObservableCollection<ActivityItemViewModel> _activityItems = [];
@@ -69,6 +70,8 @@ public partial class MainWindow : Window
     private bool _lastTelemetryOnline;
     private bool _launchInProgress;
     private CancellationTokenSource? _launchCts;
+    private bool _downloadInProgress;
+    private CancellationTokenSource? _downloadCts;
 
     private AppConfig _config;
     private bool _suppressUiEvents;
@@ -85,6 +88,7 @@ public partial class MainWindow : Window
         IAppLogger logger,
         IGameLauncher gameLauncher,
         IUpscalerManager upscalerManager,
+        IUpscalerDownloader upscalerDownloader,
         Action openLogsAction)
     {
         InitializeComponent();
@@ -100,6 +104,7 @@ public partial class MainWindow : Window
         _openLogsAction = openLogsAction;
         _gameLauncher = gameLauncher;
         _upscalerManager = upscalerManager;
+        _upscalerDownloader = upscalerDownloader;
         _preflight = new PrerequisiteChecker(_nativeEngine, _displayService, _vrrProvider, _gameLauncher);
 
         _config = _configStore.LoadConfig();
@@ -150,6 +155,9 @@ public partial class MainWindow : Window
         _launchCts?.Cancel();
         _launchCts?.Dispose();
         _launchCts = null;
+        _downloadCts?.Cancel();
+        _downloadCts?.Dispose();
+        _downloadCts = null;
         _telemetryTimer.Stop();
         _orchestrator.StateChanged -= OnOrchestratorStateChanged;
         _logger.EntryLogged -= OnLogEntryLogged;
@@ -467,6 +475,7 @@ public partial class MainWindow : Window
         StartWithWindowsCheck.IsChecked = _startupService.IsStartWithWindowsEnabled();
         RestoreRefreshCheck.IsChecked = _config.Global.RestoreRefreshRateOnExit;
         GlobalOverlayEnableCheck.IsChecked = _config.Global.EnableInGameOverlay;
+        Fsr4GpuTierCombo.SelectedIndex = Math.Clamp((int)_config.Global.PreferredFsr4GpuTier, 0, 3);
         _suppressUiEvents = false;
         LoadLibraryStatusUi();
     }
@@ -887,5 +896,141 @@ public partial class MainWindow : Window
         bool hasAntiCheat = inspection.DetectedAntiCheatFiles.Count > 0;
         ApplyUpscalerButton.IsEnabled = inspection.HasGameDirectory && !hasAntiCheat;
         RestoreUpscalerButton.IsEnabled = inspection.HasManagedDeployment;
+    }
+
+    private void Fsr4GpuTierCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents || Fsr4GpuTierCombo is null || Fsr4GpuTierCombo.SelectedIndex < 0)
+        {
+            return;
+        }
+
+        _config.Global.PreferredFsr4GpuTier = (Fsr4GpuTier)Math.Clamp(Fsr4GpuTierCombo.SelectedIndex, 0, 3);
+        _configStore.SaveConfig(_config);
+    }
+
+    private async void DownloadUpscalersButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_downloadInProgress)
+        {
+            _downloadCts?.Cancel();
+            return;
+        }
+
+        _downloadInProgress = true;
+        _downloadCts = new CancellationTokenSource();
+        CancellationToken ct = _downloadCts.Token;
+
+        DownloadUpscalersButton.Content = "Cancel Download";
+        DownloadProgressBar.Value = 0;
+        DownloadProgressBar.Visibility = Visibility.Visible;
+        DownloadStatusText.Text = "Starting official GitHub downloads...";
+        DownloadStatusText.Visibility = Visibility.Visible;
+
+        UpscalerDownloadResult? optiResult = null;
+        UpscalerDownloadResult? fsrResult = null;
+
+        try
+        {
+            string baseDir = !string.IsNullOrWhiteSpace(_configStore.DataDirectory)
+                ? _configStore.DataDirectory
+                : System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ConsoleModePro");
+
+            var optiProgress = new Progress<UpscalerDownloadProgress>(p =>
+            {
+                if (Dispatcher.HasShutdownStarted || !IsLoaded) return;
+                DownloadProgressBar.Value = Math.Clamp(p.Percent * 0.45, 0, 45);
+                DownloadStatusText.Text = $"[1/2 {p.Stage}] {p.Detail}";
+            });
+
+            optiResult = await _upscalerDownloader.DownloadOptiScalerAsync(baseDir, optiProgress, ct);
+            if (optiResult.Succeeded)
+            {
+                _config.Global.OptiScalerLibraryDirectory = optiResult.InstalledDirectory;
+                _configStore.SaveConfig(_config);
+                LoadLibraryStatusUi();
+                _logger.Info("Upscaler", $"Downloaded OptiScaler ({optiResult.VersionTag}) from {optiResult.SourceName}.");
+            }
+            else if (!ct.IsCancellationRequested)
+            {
+                _logger.Warn("Upscaler", optiResult.Message);
+            }
+
+            if (!ct.IsCancellationRequested)
+            {
+                var fsrProgress = new Progress<UpscalerDownloadProgress>(p =>
+                {
+                    if (Dispatcher.HasShutdownStarted || !IsLoaded) return;
+                    DownloadProgressBar.Value = Math.Clamp(50 + (p.Percent * 0.50), 50, 100);
+                    DownloadStatusText.Text = $"[2/2 {p.Stage}] {p.Detail}";
+                });
+
+                fsrResult = await _upscalerDownloader.DownloadFsr4OverridesAsync(
+                    baseDir,
+                    _config.Global.PreferredFsr4GpuTier,
+                    fsrProgress,
+                    ct);
+
+                if (fsrResult.Succeeded)
+                {
+                    _config.Global.Fsr4OverrideLibraryDirectory = fsrResult.InstalledDirectory;
+                    _configStore.SaveConfig(_config);
+                    LoadLibraryStatusUi();
+                    _logger.Info("Upscaler", $"Downloaded FSR 4 overrides ({fsrResult.VersionTag}) from {fsrResult.SourceName}.");
+                }
+                else if (!ct.IsCancellationRequested)
+                {
+                    _logger.Warn("Upscaler", fsrResult.Message);
+                }
+            }
+
+            if (!Dispatcher.HasShutdownStarted && IsLoaded)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    DownloadStatusText.Text = "Download canceled.";
+                }
+                else if (optiResult.Succeeded && fsrResult is { Succeeded: true })
+                {
+                    DownloadStatusText.Text = $"Ready! Downloaded {optiResult.VersionTag} ({optiResult.SourceName}) + FSR 4 overrides ({fsrResult.VersionTag}).";
+                }
+                else
+                {
+                    string summary = $"{optiResult.Message} {fsrResult?.Message}".Trim();
+                    DownloadStatusText.Text = summary;
+                    MessageBox.Show(this, summary, "FSR 4 & Upscaler Download", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!Dispatcher.HasShutdownStarted && IsLoaded)
+            {
+                DownloadStatusText.Text = "Download canceled.";
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("Upscaler", "Unexpected download error.", ex);
+            if (!Dispatcher.HasShutdownStarted && IsLoaded)
+            {
+                DownloadStatusText.Text = $"Download error: {ex.Message}";
+                MessageBox.Show(this, ex.Message, "FSR 4 & Upscaler Download", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+        finally
+        {
+            _downloadCts?.Dispose();
+            _downloadCts = null;
+            _downloadInProgress = false;
+
+            if (!Dispatcher.HasShutdownStarted && IsLoaded)
+            {
+                DownloadProgressBar.Visibility = Visibility.Collapsed;
+                DownloadUpscalersButton.Content = "⬇ Download OptiScaler & FSR 4 Files";
+                LoadLibraryStatusUi();
+                RefreshUpscalerInspection();
+            }
+        }
     }
 }

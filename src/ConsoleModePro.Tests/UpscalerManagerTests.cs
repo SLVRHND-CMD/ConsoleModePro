@@ -234,4 +234,29 @@ public sealed class UpscalerManagerTests : IDisposable
         Assert.False(File.Exists(Path.Combine(gameDir, "OptiScaler.ini")));
         Assert.False(File.Exists(Path.Combine(gameDir, UpscalerManager.ManifestFileName)));
     }
+
+    [Fact]
+    public void ApplyToGame_FindsOptiScalerInNestedWrapperFolder()
+    {
+        string gameDir = CreateSubDir("nested_game");
+        string exePath = Path.Combine(gameDir, "nested.exe");
+        File.WriteAllText(exePath, "exe");
+
+        string optiRoot = CreateSubDir("opti_nested");
+        string innerDir = CreateSubDir("opti_nested", "OptiScaler_Release");
+        File.WriteAllText(Path.Combine(innerDir, "OptiScaler.dll"), "OPTI-NESTED");
+
+        var manager = new UpscalerManager(amdDriverFsr4Probe: () => true);
+        var profile = new GameProfile
+        {
+            ExeName = "nested.exe",
+            ExePath = exePath,
+            DisplayName = "Nested Game",
+            EnableOptiScaler = true
+        };
+
+        UpscalerActionResult res = manager.ApplyToGame(profile, new GlobalSettings { OptiScalerLibraryDirectory = optiRoot });
+        Assert.True(res.Succeeded);
+        Assert.Equal("OPTI-NESTED", File.ReadAllText(Path.Combine(gameDir, "dxgi.dll")));
+    }
 }

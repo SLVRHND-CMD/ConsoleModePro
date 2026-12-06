@@ -34,7 +34,8 @@ public sealed class UpscalerManager : IUpscalerManager
     [
         "OptiScaler.ini",
         "nvngx_dlssg.dll",
-        "dlssg_to_fsr3_amd_is_better.dll"
+        "dlssg_to_fsr3_amd_is_better.dll",
+        "fakenvapi.dll"
     ];
 
     private readonly IAppLogger _logger;
@@ -233,15 +234,14 @@ public sealed class UpscalerManager : IUpscalerManager
                 return new UpscalerActionResult(false, "Choose your downloaded OptiScaler folder first.");
             }
 
-            optiSourceDir = global.OptiScalerLibraryDirectory;
-            string dllCandidate = Path.Combine(optiSourceDir, "OptiScaler.dll");
-            string dxgiCandidate = Path.Combine(optiSourceDir, "dxgi.dll");
-            optiMainSourceFile = File.Exists(dllCandidate) ? dllCandidate : (File.Exists(dxgiCandidate) ? dxgiCandidate : null);
-            if (optiMainSourceFile is null)
+            (string? resolvedOptiDir, string? mainFile) = ResolveOptiScalerSource(global.OptiScalerLibraryDirectory);
+            optiSourceDir = resolvedOptiDir;
+            optiMainSourceFile = mainFile;
+            if (optiSourceDir is null || optiMainSourceFile is null)
             {
                 return new UpscalerActionResult(
                     false,
-                    $"Could not find OptiScaler.dll (or dxgi.dll) in '{optiSourceDir}'.");
+                    $"Could not find OptiScaler.dll (or dxgi.dll) in '{global.OptiScalerLibraryDirectory}'.");
             }
         }
 
@@ -589,5 +589,33 @@ public sealed class UpscalerManager : IUpscalerManager
         {
             return null;
         }
+    }
+
+    private static (string? SourceDir, string? MainDllPath) ResolveOptiScalerSource(string libraryDir)
+    {
+        string dllRoot = Path.Combine(libraryDir, "OptiScaler.dll");
+        if (File.Exists(dllRoot))
+        {
+            return (libraryDir, dllRoot);
+        }
+
+        string dxgiRoot = Path.Combine(libraryDir, "dxgi.dll");
+        if (File.Exists(dxgiRoot))
+        {
+            return (libraryDir, dxgiRoot);
+        }
+
+        List<string> nested = EnumerateFilesBounded(libraryDir, 2)
+            .Where(p => string.Equals(Path.GetFileName(p), "OptiScaler.dll", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(Path.GetFileName(p), "dxgi.dll", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(p => p.Length)
+            .ToList();
+
+        if (nested.Count == 0)
+        {
+            return (null, null);
+        }
+
+        return (Path.GetDirectoryName(nested[0]), nested[0]);
     }
 }
