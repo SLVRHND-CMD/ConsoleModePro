@@ -182,7 +182,7 @@ public sealed class UpscalerDownloaderTests : IDisposable
 
         UpscalerDownloadResult res = await downloader.DownloadFsr4OverridesAsync(_tempRoot, tier);
 
-        Assert.True(res.Succeeded);
+        Assert.True(res.Succeeded, res.Message);
         Assert.Equal("dll-2026-11-22", res.VersionTag);
         Assert.Contains(handler.RequestedUrls, u => u.EndsWith(expectedAssetName));
 
@@ -260,9 +260,9 @@ public sealed class UpscalerDownloaderTests : IDisposable
         var handler = new FakeHttpMessageHandler(req =>
         {
             string url = req.RequestUri!.ToString();
-            if (url.Contains("optiscaler/OptiScaler/releases/latest")) return JsonResponse(officialJson);
+            if (url.Contains("api.github.com/repos/optiscaler/OptiScaler/releases/latest")) return JsonResponse(officialJson);
+            if (url.Contains("api.github.com/repos/tuncer-scout24/OptiScaler-BC250/releases")) return JsonResponse(bc250Json);
             if (url.EndsWith(".7z")) return BytesResponse(Encoding.UTF8.GetBytes("FAKE-7Z-ARCHIVE"));
-            if (url.Contains("OptiScaler-BC250/releases")) return JsonResponse(bc250Json);
             if (url.EndsWith(".zip.sha256")) return BytesResponse(Encoding.UTF8.GetBytes(bc250Sha));
             if (url.EndsWith(".zip")) return BytesResponse(bc250Zip);
             return new HttpResponseMessage(HttpStatusCode.NotFound);
@@ -273,7 +273,7 @@ public sealed class UpscalerDownloaderTests : IDisposable
         // Case A: 7z extraction unavailable -> seamless fallback to OptiScaler-BC250 verified ZIP
         var dlNo7z = new UpscalerDownloader(httpClient: http, canExtractSevenZip: () => false);
         UpscalerDownloadResult resFallback = await dlNo7z.DownloadOptiScalerAsync(_tempRoot);
-        Assert.True(resFallback.Succeeded);
+        Assert.True(resFallback.Succeeded, resFallback.Message);
         Assert.Equal("tuncer-scout24/OptiScaler-BC250", resFallback.SourceName);
         Assert.Equal("BC250-OPTISCALER", File.ReadAllText(Path.Combine(resFallback.InstalledDirectory, "OptiScaler.dll")));
 
@@ -290,7 +290,7 @@ public sealed class UpscalerDownloaderTests : IDisposable
             });
 
         UpscalerDownloadResult resOfficial = await dlWith7z.DownloadOptiScalerAsync(_tempRoot);
-        Assert.True(resOfficial.Succeeded);
+        Assert.True(resOfficial.Succeeded, resOfficial.Message);
         Assert.Equal("optiscaler/OptiScaler", resOfficial.SourceName);
         Assert.Equal("v0.9.5", resOfficial.VersionTag);
         Assert.Equal("OFFICIAL-0.9.5", File.ReadAllText(Path.Combine(resOfficial.InstalledDirectory, "OptiScaler.dll")));
