@@ -27,6 +27,12 @@ public sealed class GameProfile
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string ExeName { get; set; } = string.Empty;
     public string DisplayName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Optional full path to the game executable. When set, ConsoleMode Pro can launch the
+    /// game directly ("Launch &amp; Inject") and verify it exists during Pre-Flight checks.
+    /// </summary>
+    public string ExePath { get; set; } = string.Empty;
     public TargetFpsMode TargetFpsMode { get; set; } = TargetFpsMode.Balanced40;
     public int CustomTargetFps { get; set; } = 45;
     public SyncStrategy SyncStrategy { get; set; } = SyncStrategy.FixedIntegerRefresh;
@@ -41,6 +47,7 @@ public sealed class GameProfile
         Id = Id,
         ExeName = ExeName,
         DisplayName = DisplayName,
+        ExePath = ExePath,
         TargetFpsMode = TargetFpsMode,
         CustomTargetFps = CustomTargetFps,
         SyncStrategy = SyncStrategy,

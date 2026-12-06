@@ -5,6 +5,7 @@ obj/
 *.user
 *.suo
 releases/
+dist/
 
 # CMake / C++
 build/

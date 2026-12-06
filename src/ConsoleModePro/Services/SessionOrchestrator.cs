@@ -209,6 +209,105 @@ public sealed class SessionOrchestrator : IDisposable
         }
     }
 
+    /// <summary>
+    /// Launches the profile's game via <paramref name="launcher"/>, waits for its process to appear,
+    /// then injects the native hook. If the auto-apply watcher attaches first, that session is reused.
+    /// </summary>
+    public async Task<bool> LaunchAndActivateAsync(
+        GameProfile profile,
+        IGameLauncher launcher,
+        TimeSpan timeout,
+        CancellationToken cancellationToken = default,
+        TimeSpan? pollInterval = null,
+        TimeSpan? autoApplyGrace = null)
+    {
+        string exeName = NativeEngineService.NormalizeExeName(profile.ExeName);
+        if (_nativeEngine.IsProtectedExecutable(exeName))
+        {
+            SetIdleMessage($"Blocked protected executable '{exeName}'.");
+            return false;
+        }
+
+        if (profile.TargetFpsMode == TargetFpsMode.Off)
+        {
+            SetIdleMessage($"Profile '{profile.DisplayName}' is set to Off.");
+            return false;
+        }
+
+        if (State != SessionState.Idle)
+        {
+            _logger.Warn("Launcher", "A session is already active; deactivate it before launching another game.");
+            return false;
+        }
+
+        _logger.Info("Launcher", $"Launching {profile.DisplayName} ({exeName})...");
+        GameLaunchResult launch = launcher.Launch(profile);
+        if (!launch.Succeeded)
+        {
+            SetIdleMessage($"Launch failed: {launch.Message}");
+            return false;
+        }
+
+        TimeSpan poll = pollInterval ?? TimeSpan.FromMilliseconds(250);
+        // Give the auto-apply watcher a moment to attach first so we don't double-activate.
+        TimeSpan grace = profile.AutoApply ? (autoApplyGrace ?? TimeSpan.FromSeconds(1.5)) : TimeSpan.Zero;
+        DateTime deadline = DateTime.UtcNow + timeout;
+        DateTime? firstSeenUtc = null;
+
+        while (DateTime.UtcNow < deadline)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            lock (_sync)
+            {
+                if (_state != SessionState.Idle)
+                {
+                    bool sameGame = _activeProfile is not null && string.Equals(
+                        NativeEngineService.NormalizeExeName(_activeProfile.ExeName), exeName, StringComparison.OrdinalIgnoreCase);
+                    _logger.Info("Launcher", sameGame
+                        ? $"{exeName} was attached by auto-apply."
+                        : "Another session became active while waiting for launch.");
+                    return sameGame;
+                }
+            }
+
+            if (launcher.IsProcessRunning(exeName))
+            {
+                firstSeenUtc ??= DateTime.UtcNow;
+                if (DateTime.UtcNow - firstSeenUtc.Value >= grace)
+                {
+                    lock (_sync)
+                    {
+                        if (_state != SessionState.Idle)
+                        {
+                            continue;
+                        }
+
+                        _logger.Info("Launcher", $"{exeName} detected — injecting native hook.");
+                        return ActivateProfile(profile, isManual: true);
+                    }
+                }
+            }
+
+            await Task.Delay(poll, cancellationToken).ConfigureAwait(false);
+        }
+
+        SetIdleMessage($"Timed out waiting for {exeName} to start.");
+        return false;
+    }
+
+    /// <summary>Publishes an Idle status message without clobbering a session that became active concurrently.</summary>
+    private void SetIdleMessage(string message)
+    {
+        lock (_sync)
+        {
+            if (_state == SessionState.Idle)
+            {
+                SetState(SessionState.Idle, null, message);
+            }
+        }
+    }
+
     public void Deactivate()
     {
         lock (_sync)

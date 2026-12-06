@@ -1,0 +1,322 @@
+using ConsoleModePro.Models;
+using ConsoleModePro.Services;
+using ConsoleModePro.Services.Interfaces;
+using ConsoleModePro.UI;
+using Xunit;
+
+namespace ConsoleModePro.Tests;
+
+/// <summary>
+/// Pre-Flight checker + Launch &amp; Inject workflow tests. Everything is mocked:
+/// no real processes are started, no DLLs injected, no display or VRR changes.
+/// </summary>
+public sealed class ControlCenterTests
+{
+    private sealed class FakeDisplay : IDisplayService
+    {
+        public DisplayCapabilities Caps { get; set; } = new()
+        {
+            Width = 2560,
+            Height = 1440,
+            CurrentRefreshRateHz = 144,
+            SupportedRefreshRatesHz = [60, 120, 144]
+        };
+        public List<int> SetCalls { get; } = [];
+        public DisplayCapabilities GetPrimaryDisplayCapabilities() => Caps;
+        public bool SetRefreshRate(int refreshRateHz)
+        {
+            SetCalls.Add(refreshRateHz);
+            return true;
+        }
+    }
+
+    private sealed class FakeEngine : INativeEngineService
+    {
+        public bool HookPresent { get; set; } = true;
+        public bool Ipc { get; set; } = true;
+        public bool Telemetry { get; set; }
+        public List<string> AttachCalls { get; } = [];
+        public bool IsProtectedExecutable(string? exeName) => NativeEngineService.CheckProtectedExecutable(exeName);
+        public NativeEngineStatus GetStatus() =>
+            new(HookPresent, "hook.dll", Ipc, Telemetry ? 4321u : 0u, NativeGraphicsApi.DirectX11, 40, 25, Telemetry);
+        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
+        {
+            AttachCalls.Add(exeName);
+            return new NativeAttachResult(true, 4321, "Attached");
+        }
+        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags) => true;
+        public void ClearActiveConfig() { }
+        public void Dispose() { }
+    }
+
+    private sealed class FakeWatcher : IProcessWatcher
+    {
+        public event EventHandler<string>? ProfileProcessStarted;
+        public event EventHandler<string>? ProfileProcessExited;
+        public void UpdateWatchedExecutables(IEnumerable<string> exeNames) { }
+        public void Start() { }
+        public void Stop() { }
+        public IReadOnlyList<RunningAppInfo> GetRunningWindowedApps() => [];
+        public void TriggerStart(string exe) => ProfileProcessStarted?.Invoke(this, exe);
+        public void TriggerExit(string exe) => ProfileProcessExited?.Invoke(this, exe);
+        public void Dispose() { }
+    }
+
+    private sealed class FakeVrr : IVrrProvider
+    {
+        public GpuVrrVendor Vendor => GpuVrrVendor.None;
+        public string ProviderSummary => "Hardware VRR unavailable";
+        public bool IsSupported { get; set; }
+        public bool IsVrrEnabled() => false;
+        public bool TrySetVrrEnabled(bool enabled) => false;
+        public void Dispose() { }
+    }
+
+    private sealed class MemoryConfig : IConfigStore
+    {
+        public string DataDirectory => string.Empty;
+        public AppConfig Config { get; set; } = new();
+        public RecoveryState? Recovery { get; set; }
+        public AppConfig LoadConfig() => Config;
+        public void SaveConfig(AppConfig config) => Config = config;
+        public RecoveryState? LoadRecoveryState() => Recovery;
+        public void SaveRecoveryStateAtomic(RecoveryState state) => Recovery = state;
+        public void ClearRecoveryState() => Recovery = null;
+    }
+
+    private sealed class FakeLauncher : IGameLauncher
+    {
+        public bool LaunchSucceeds { get; set; } = true;
+        public int LaunchCalls { get; private set; }
+        public int RunningAfterProbes { get; set; } = 2;
+        public bool AlreadyRunning { get; set; }
+        public Action? OnLaunch { get; set; }
+        private int _probes;
+
+        public GameLaunchResult Launch(GameProfile profile)
+        {
+            LaunchCalls++;
+            OnLaunch?.Invoke();
+            return LaunchSucceeds
+                ? new GameLaunchResult(true, 4321, "Launched")
+                : new GameLaunchResult(false, 0, "boom");
+        }
+
+        public bool IsProcessRunning(string exeName)
+        {
+            if (AlreadyRunning) return true;
+            if (LaunchCalls == 0) return false;
+            return ++_probes >= RunningAfterProbes;
+        }
+    }
+
+    private static GameProfile Profile(string exe = "eldenring.exe", string path = @"C:\Games\ELDEN RING\eldenring.exe", bool autoApply = false) => new()
+    {
+        ExeName = exe,
+        DisplayName = "Elden Ring",
+        ExePath = path,
+        TargetFpsMode = TargetFpsMode.Balanced40,
+        SyncStrategy = SyncStrategy.FixedIntegerRefresh,
+        AutoApply = autoApply
+    };
+
+    private static PrerequisiteCheck Find(PrerequisiteReport r, string name) => r.Checks.Single(c => c.Name == name);
+
+    // ---------------- Pre-Flight ----------------
+
+    [Fact]
+    public void Preflight_AllGood_IsReady()
+    {
+        var checker = new PrerequisiteChecker(new FakeEngine(), new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
+            fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
+
+        PrerequisiteReport report = checker.Run(Profile());
+
+        Assert.True(report.IsReady);
+        Assert.Equal(0, report.FailureCount);
+        Assert.Equal(PrerequisiteStatus.Pass, Find(report, "Game Path").Status);
+        Assert.Contains("ready to launch", Find(report, "Game Process").Detail);
+    }
+
+    [Fact]
+    public void Preflight_MissingHookDll_Fails_MissingDriversDll_Warns()
+    {
+        var engine = new FakeEngine { HookPresent = false };
+        var checker = new PrerequisiteChecker(engine, new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
+            fileExists: p => p != "drivers.dll", isElevated: () => true, driversDllPath: "drivers.dll");
+
+        PrerequisiteReport report = checker.Run(Profile());
+
+        Assert.False(report.IsReady);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Hook Engine DLL").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "GPU Drivers DLL").Status);
+    }
+
+    [Fact]
+    public void Preflight_NotElevated_And60HzDisplay_Warn_ButBalanced40FixedFails()
+    {
+        var display = new FakeDisplay
+        {
+            Caps = new DisplayCapabilities { Width = 1920, Height = 1080, CurrentRefreshRateHz = 60, SupportedRefreshRatesHz = [60] }
+        };
+        var checker = new PrerequisiteChecker(new FakeEngine(), display, new FakeVrr(), new FakeLauncher(),
+            fileExists: _ => true, isElevated: () => false, driversDllPath: "drivers.dll");
+
+        PrerequisiteReport report = checker.Run(Profile());
+
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Administrator").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Display").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Profile").Status);
+        Assert.False(report.IsReady);
+    }
+
+    [Fact]
+    public void Preflight_GamePathMismatchOrMissing_Fails_EmptyPathWarns()
+    {
+        var checker = new PrerequisiteChecker(new FakeEngine(), new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
+            fileExists: _ => false, isElevated: () => true, driversDllPath: "drivers.dll");
+
+        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile()), "Game Path").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile(path: @"C:\Games\other.exe")), "Game Path").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(checker.Run(Profile(path: "")), "Game Path").Status);
+    }
+
+    [Fact]
+    public void Preflight_ProtectedExecutable_Fails()
+    {
+        var checker = new PrerequisiteChecker(new FakeEngine(), new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
+            fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
+
+        PrerequisiteReport report = checker.Run(Profile(exe: "explorer.exe", path: @"C:\Windows\explorer.exe"));
+
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Profile").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Path").Status);
+    }
+
+    [Fact]
+    public void Preflight_RunningAndAttached_ReportsHookApi()
+    {
+        var engine = new FakeEngine { Telemetry = true };
+        var checker = new PrerequisiteChecker(engine, new FakeDisplay(), new FakeVrr(), new FakeLauncher { AlreadyRunning = true },
+            fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
+
+        Assert.Contains("hook attached", Find(checker.Run(Profile()), "Game Process").Detail);
+    }
+
+    [Fact]
+    public void AddGameDialog_ResolveExePath_OnlyKeepsMatchingPath()
+    {
+        Assert.Equal(@"C:\G\game.exe", AddGameDialog.ResolveExePathForName(@"C:\G\game.exe", "GAME.exe"));
+        Assert.Equal(string.Empty, AddGameDialog.ResolveExePathForName(@"C:\G\game.exe", "other.exe"));
+        Assert.Equal(string.Empty, AddGameDialog.ResolveExePathForName(string.Empty, "game.exe"));
+    }
+
+    [Fact]
+    public void GameProfile_Clone_PreservesExePath()
+    {
+        Assert.Equal(@"C:\Games\ELDEN RING\eldenring.exe", Profile().Clone().ExePath);
+    }
+
+    // ---------------- Launch & Inject ----------------
+
+    private static (SessionOrchestrator Orch, FakeEngine Engine, FakeWatcher Watcher, MemoryConfig Config) CreateOrchestrator()
+    {
+        var engine = new FakeEngine();
+        var watcher = new FakeWatcher();
+        var config = new MemoryConfig();
+        var orch = new SessionOrchestrator(new FakeDisplay(), engine, watcher, new FakeVrr(), config);
+        return (orch, engine, watcher, config);
+    }
+
+    private static readonly TimeSpan FastPoll = TimeSpan.FromMilliseconds(5);
+
+    [Fact]
+    public async Task LaunchAndActivate_LaunchesThenInjectsOnceProcessAppears()
+    {
+        var (orch, engine, _, config) = CreateOrchestrator();
+        var launcher = new FakeLauncher { RunningAfterProbes = 3 };
+
+        bool ok = await orch.LaunchAndActivateAsync(Profile(), launcher, TimeSpan.FromSeconds(5), pollInterval: FastPoll);
+
+        Assert.True(ok);
+        Assert.Equal(1, launcher.LaunchCalls);
+        Assert.Equal(["eldenring.exe"], engine.AttachCalls);
+        Assert.Equal(SessionState.ActiveManual, orch.State);
+        Assert.NotNull(config.Recovery);
+    }
+
+    [Fact]
+    public async Task LaunchAndActivate_LaunchFailure_DoesNotInject()
+    {
+        var (orch, engine, _, _) = CreateOrchestrator();
+        var launcher = new FakeLauncher { LaunchSucceeds = false };
+
+        bool ok = await orch.LaunchAndActivateAsync(Profile(), launcher, TimeSpan.FromSeconds(1), pollInterval: FastPoll);
+
+        Assert.False(ok);
+        Assert.Empty(engine.AttachCalls);
+        Assert.Equal(SessionState.Idle, orch.State);
+        Assert.Contains("Launch failed", orch.StatusMessage);
+    }
+
+    [Fact]
+    public async Task LaunchAndActivate_TimesOut_WhenProcessNeverAppears()
+    {
+        var (orch, engine, _, _) = CreateOrchestrator();
+        var launcher = new FakeLauncher { RunningAfterProbes = int.MaxValue };
+
+        bool ok = await orch.LaunchAndActivateAsync(Profile(), launcher, TimeSpan.FromMilliseconds(60), pollInterval: FastPoll);
+
+        Assert.False(ok);
+        Assert.Empty(engine.AttachCalls);
+        Assert.Contains("Timed out", orch.StatusMessage);
+    }
+
+    [Fact]
+    public async Task LaunchAndActivate_ProtectedExecutable_NeverLaunches()
+    {
+        var (orch, engine, _, _) = CreateOrchestrator();
+        var launcher = new FakeLauncher();
+
+        bool ok = await orch.LaunchAndActivateAsync(Profile(exe: "ConsoleModePro.exe", path: @"C:\x\ConsoleModePro.exe"),
+            launcher, TimeSpan.FromSeconds(1), pollInterval: FastPoll);
+
+        Assert.False(ok);
+        Assert.Equal(0, launcher.LaunchCalls);
+        Assert.Empty(engine.AttachCalls);
+    }
+
+    [Fact]
+    public async Task LaunchAndActivate_AutoApplyWatcherAttachesFirst_NoDoubleInjection()
+    {
+        var (orch, engine, watcher, config) = CreateOrchestrator();
+        GameProfile profile = Profile(autoApply: true);
+        config.Config.Profiles.Add(profile);
+
+        // Simulate the process watcher firing as soon as the game starts.
+        var launcher = new FakeLauncher { RunningAfterProbes = 1, OnLaunch = () => watcher.TriggerStart("eldenring.exe") };
+
+        bool ok = await orch.LaunchAndActivateAsync(profile, launcher, TimeSpan.FromSeconds(5),
+            pollInterval: FastPoll, autoApplyGrace: TimeSpan.FromSeconds(2));
+
+        Assert.True(ok);
+        Assert.Single(engine.AttachCalls);
+        Assert.Equal(SessionState.ActiveAuto, orch.State);
+    }
+
+    [Fact]
+    public async Task LaunchAndActivate_Cancelled_StopsWaitingWithoutInjecting()
+    {
+        var (orch, engine, _, _) = CreateOrchestrator();
+        var launcher = new FakeLauncher { RunningAfterProbes = int.MaxValue };
+        using var cts = new CancellationTokenSource();
+        cts.CancelAfter(25);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            orch.LaunchAndActivateAsync(Profile(), launcher, TimeSpan.FromSeconds(5), cts.Token, pollInterval: FastPoll));
+
+        Assert.Equal(1, launcher.LaunchCalls);
+        Assert.Empty(engine.AttachCalls);
+        Assert.Equal(SessionState.Idle, orch.State);
+    }
+}

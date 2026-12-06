@@ -105,6 +105,7 @@ public partial class App : Application
             startupService,
             _orchestrator,
             _logger,
+            new GameLauncher(_logger),
             OpenLogsFolder);
 
         AppConfig config = _configStore.LoadConfig();

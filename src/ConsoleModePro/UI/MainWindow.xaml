@@ -3,9 +3,9 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="ConsoleMode Pro"
         Width="960"
-        Height="740"
-        MinWidth="860"
-        MinHeight="640"
+        Height="860"
+        MinWidth="900"
+        MinHeight="680"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource BgWindowBrush}"
         Closing="Window_Closing"
@@ -178,6 +178,7 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel Grid.Column="0" VerticalAlignment="Center">
                         <TextBlock x:Name="SessionHeadlineText"
@@ -191,8 +192,17 @@
                                    Foreground="{StaticResource TextSecondaryBrush}"
                                    Margin="0,2,0,0" />
                     </StackPanel>
-                    <Button x:Name="ActivateToggleButton"
+                    <Button x:Name="LaunchGameButton"
                             Grid.Column="1"
+                            Content="▶ Launch &amp; Inject"
+                            Style="{StaticResource PrimaryButtonStyle}"
+                            Padding="16,9"
+                            Margin="0,0,8,0"
+                            ToolTip="Start the game from its saved path and inject the ConsoleMode Pro hook as soon as it appears."
+                            Click="LaunchGameButton_Click" />
+                    <Button x:Name="ActivateToggleButton"
+                            Grid.Column="2"
+                            ToolTip="Inject into the selected game if it is already running."
                             Content="Activate Selected"
                             Style="{StaticResource PrimaryButtonStyle}"
                             Padding="16,9"
@@ -203,6 +213,61 @@
             <!-- Profile & Engine Settings -->
             <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
                 <StackPanel>
+                    <!-- Pre-Flight Readiness Card -->
+                    <Border Background="{StaticResource BgCardBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="16"
+                            Margin="0,0,0,12">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Ellipse x:Name="PreflightSummaryDot" Width="10" Height="10" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                                        <TextBlock Text="Pre-Flight Readiness" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    </StackPanel>
+                                    <TextBlock x:Name="PreflightSummaryText"
+                                               Text="Checking prerequisites..."
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextSecondaryBrush}"
+                                               Margin="0,2,0,0" />
+                                </StackPanel>
+                                <Button x:Name="SetGamePathButton"
+                                        Grid.Column="1"
+                                        Content="Set Game Path…"
+                                        Style="{StaticResource BaseButtonStyle}"
+                                        Margin="0,0,8,0"
+                                        Click="SetGamePathButton_Click" />
+                                <Button Grid.Column="2"
+                                        Content="Re-check"
+                                        Style="{StaticResource BaseButtonStyle}"
+                                        Click="RecheckButton_Click" />
+                            </Grid>
+                            <ItemsControl x:Name="PreflightList">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Margin="0,3">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto" />
+                                                <ColumnDefinition Width="150" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="{Binding Glyph}" Foreground="{Binding StatusBrush}" FontWeight="Bold" Width="18" />
+                                            <TextBlock Grid.Column="1" Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                            <TextBlock Grid.Column="2" Text="{Binding Detail}" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" TextWrapping="Wrap" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </Border>
+
                     <!-- Target FPS Preset Card -->
                     <Border Background="{StaticResource BgCardBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
@@ -291,6 +356,54 @@
                             <CheckBox x:Name="StartWithWindowsCheck" Content="Start ConsoleMode Pro with Windows (minimized to tray)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="GlobalOptionChanged" />
                             <CheckBox x:Name="RestoreRefreshCheck" Content="Restore desktop refresh rate on game exit" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10" Click="GlobalOptionChanged" />
                             <Button Content="Open Logs Folder" Style="{StaticResource BaseButtonStyle}" HorizontalAlignment="Left" Click="OpenLogsButton_Click" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Live Activity Console -->
+                    <Border Background="{StaticResource BgCardBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="16"
+                            Margin="0,12,0,0">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="Live Activity" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock Text="Launch, injection, hook, display and VRR events in real time."
+                                               FontSize="12"
+                                               Foreground="{StaticResource TextSecondaryBrush}" />
+                                </StackPanel>
+                                <CheckBox x:Name="AutoScrollCheck"
+                                          Grid.Column="1"
+                                          Content="Auto-scroll"
+                                          IsChecked="True"
+                                          VerticalAlignment="Center"
+                                          Foreground="{StaticResource TextSecondaryBrush}"
+                                          Margin="0,0,10,0" />
+                                <Button Grid.Column="2"
+                                        Content="Clear"
+                                        Style="{StaticResource BaseButtonStyle}"
+                                        Click="ClearActivityButton_Click" />
+                            </Grid>
+                            <ListBox x:Name="ActivityLogList"
+                                     Height="190"
+                                     Background="{StaticResource BgInputBrush}"
+                                     BorderBrush="{StaticResource BorderSubtleBrush}"
+                                     FontFamily="Consolas"
+                                     FontSize="11"
+                                     ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                                <ListBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <TextBlock Text="{Binding Text}" Foreground="{Binding LevelBrush}" TextWrapping="Wrap" />
+                                    </DataTemplate>
+                                </ListBox.ItemTemplate>
+                            </ListBox>
                         </StackPanel>
                     </Border>
                 </StackPanel>

@@ -13,6 +13,7 @@ public partial class AddGameDialog : Window
     private readonly IProcessWatcher _processWatcher;
     private readonly INativeEngineService _nativeEngine;
     private string _lastAutoFilledDisplayName = string.Empty;
+    private string _candidateExePath = string.Empty;
 
     public AddGameDialog(IProcessWatcher processWatcher, INativeEngineService nativeEngine)
     {
@@ -24,6 +25,29 @@ public partial class AddGameDialog : Window
 
     public string SelectedExeName { get; private set; } = string.Empty;
     public string SelectedDisplayName { get; private set; } = string.Empty;
+
+    /// <summary>Full executable path when known (Browse, or resolved from the running process); otherwise empty.</summary>
+    public string SelectedExePath { get; private set; } = string.Empty;
+
+    internal static string ResolveExePathForName(string candidatePath, string exeName) =>
+        !string.IsNullOrWhiteSpace(candidatePath) &&
+        string.Equals(Path.GetFileName(candidatePath), Path.GetFileName(exeName?.Trim() ?? string.Empty), StringComparison.OrdinalIgnoreCase)
+            ? candidatePath
+            : string.Empty;
+
+    private static string TryGetProcessPath(int processId)
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetProcessById(processId);
+            return proc.MainModule?.FileName ?? string.Empty;
+        }
+        catch
+        {
+            // Access denied (elevated / protected process) or process exited.
+            return string.Empty;
+        }
+    }
 
     internal static (bool IsValid, string? NormalizedExe, string? ErrorMessage) ValidateExeInput(
         string? rawInput,
@@ -75,6 +99,7 @@ public partial class AddGameDialog : Window
         if (dialog.ShowDialog(this) == true)
         {
             string fileName = Path.GetFileName(dialog.FileName);
+            _candidateExePath = dialog.FileName;
             ExeNameTextBox.Text = fileName;
             if (string.IsNullOrWhiteSpace(DisplayNameTextBox.Text) ||
                 string.Equals(DisplayNameTextBox.Text.Trim(), _lastAutoFilledDisplayName, StringComparison.Ordinal))
@@ -90,6 +115,7 @@ public partial class AddGameDialog : Window
     {
         if (RunningAppsList.SelectedItem is RunningAppInfo app)
         {
+            _candidateExePath = TryGetProcessPath(app.ProcessId);
             ExeNameTextBox.Text = app.ExeName;
             DisplayNameTextBox.Text = app.WindowTitle;
             _lastAutoFilledDisplayName = app.WindowTitle;
@@ -134,6 +160,7 @@ public partial class AddGameDialog : Window
 
         SelectedExeName = exeName;
         SelectedDisplayName = displayName;
+        SelectedExePath = ResolveExePathForName(_candidateExePath, exeName);
         DialogResult = true;
         Close();
     }
