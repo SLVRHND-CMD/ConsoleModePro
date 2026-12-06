@@ -6,6 +6,9 @@ public sealed class GlobalSettings
     public bool StartMinimizedToTray { get; set; }
     public bool RestoreRefreshRateOnExit { get; set; } = true;
     public bool ShowTrayNotifications { get; set; } = true;
+    public bool EnableInGameOverlay { get; set; } = true;
+    public string OptiScalerLibraryDirectory { get; set; } = string.Empty;
+    public string Fsr4OverrideLibraryDirectory { get; set; } = string.Empty;
     public SyncStrategy DefaultSyncStrategy { get; set; } = SyncStrategy.FixedIntegerRefresh;
     public int QuickActivateDelaySeconds { get; set; } = 5;
 }

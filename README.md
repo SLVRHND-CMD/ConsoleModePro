@@ -22,9 +22,9 @@
 | **External Dependencies** | **None** — built-in native C++20 hook & driver DLLs | Requires RTSS (+ optional Lossless Scaling) |
 | **Frame Pacing** | In-process DX11 / DX12 / Vulkan / OpenGL present hooks + sub-ms pacer | Orchestrates `RTSSHooks64.dll` |
 | **Swapchain Upgrades** | DX11 Flip Model (`FLIP_DISCARD` + `ALLOW_TEARING` + waitable object) | None |
-| **In-Game Overlay** | Built-in Dear ImGui Quick Access menu + HUD across DX11, DX12, Vulkan & OpenGL (`Alt+Insert` / `Guide+A` / `LB+RB+Back`) | External RTSS OSD |
+| **In-Game Overlay** | Built-in Dear ImGui Quick Access menu + HUD across DX11, DX12, Vulkan & OpenGL (`Alt+Insert` menu, `Alt+O` bar toggle, global off switch) | External RTSS OSD |
 | **Hardware VRR** | Direct NVIDIA NVAPI & AMD ADLX G-Sync / FreeSync control | Manual / OS default |
-| **Control Center & Launch** | Pre-Flight Readiness monitor, per-game profiles, one-click **Launch & Inject**, Live Activity console | Profile selector + tray app |
+| **Control Center & Launch** | Ready Check monitor, per-game profiles, one-click **Launch Game**, Recent Activity console | Profile selector + tray app |
 | **Custom FPS Targets** | 60 / 40 / 30 / **Custom FPS** + exact NTSC rational pacing | 60 / 40 / 30 / LSFG 3x |
 | **Anti-Cheat / Multiplayer** | **Single-player / offline focused** (uses DLL injection) | **Anti-cheat safe** (zero injection) |
 
@@ -32,11 +32,12 @@
 
 ## Implemented Capabilities
 
-- **Desktop Control Center (`ConsoleModePro.exe`):** Manages per-game FPS/sync profiles, runs live **Pre-Flight Readiness** checks (native DLLs, Shared-Memory IPC, Administrator elevation, display Hz capability, GPU VRR status, game path & process status), launches and injects via one-click **Launch & Inject** or attaches automatically on launch, and streams real-time FPS/frametime/API telemetry alongside a **Live Activity** log console.
+- **Desktop Control Center (`ConsoleModePro.exe`):** Manages per-game FPS/sync profiles, runs live **Ready Check** diagnostics (frame pacer DLL, live connection, Administrator permissions, display Hz capability, GPU VRR status, game location & process status), launches and connects via one-click **Launch Game** or attaches automatically on launch, and streams real-time FPS/frametime/API telemetry alongside a **Recent Activity** console.
 - **M1 / M1.5 — Native C++20 DX11 & DX12 Hook (`ConsoleModePro.Hook.x64.dll`):** Hooks `IDXGISwapChain::Present`, `Present1`, `ResizeBuffers`, and swapchain creation via MinHook, upgrading DX11 games to Flip Model (`FLIP_DISCARD`, `ALLOW_TEARING`, waitable swapchains) with sub-millisecond hybrid/waitable/busy-wait pacing and exact NTSC rational targets (`5994/100`, `3996/100`, `2997/100`).
-- **M2A — In-Game Quick Access Overlay:** Dear ImGui overlay rendered directly in DX11, DX12, Vulkan, and OpenGL games (telemetry HUD modes + live FPS/pacing overrides via `Alt+Insert`, `Guide+A`, or `LB+RB+Back`).
+- **M2A — In-Game Quick Access Overlay:** Dear ImGui overlay rendered directly in DX11, DX12, Vulkan, and OpenGL games (compact bar / live graph / hidden startup options, `Alt+O` show/hide toggle, global master off switch, and live FPS/pacing menu via `Alt+Insert`, `Guide+A`, or `LB+RB+Back`).
 - **M2B — Hardware VRR Driver Control (`ConsoleModePro.Drivers.x64.dll`):** Direct NVIDIA G-Sync (NVAPI) and AMD FreeSync (ADLX v2.0) driver interrogation and crash-safe state toggling/restoration.
 - **M2C — Vulkan & OpenGL Hook Support:** Non-intrusive late-load hooks for `vulkan-1.dll` (+ direct ICD driver entrypoints) and `opengl32.dll` (`wglSwapBuffers` / `wglDeleteContext`), plus `PresentArbiter` protection against DXGI-interop double-pacing.
+- **M3A — FSR 4 & Upscaler Boost Manager (Optional):** Anti-cheat-aware deployment, `.cmpro.orig` backup, and SHA-256 one-click restore for user-supplied **OptiScaler** (`dxgi.dll`) and **RX 6000 FSR 4 shader overrides** (`amd_fidelityfx_upscaler_dx12.dll`).
 
 See [spec.md](./spec.md) for the full roadmap (including M3 built-in swapchain Frame Generation & M4 Console-Grade Dynamic Automation).
 
@@ -52,7 +53,38 @@ Every push to `main` builds a self-contained Windows bundle on GitHub Actions (n
    - `ConsoleModePro.exe`
    - `ConsoleModePro.Hook.x64.dll`
    - `ConsoleModePro.Drivers.x64.dll`
-4. Run `ConsoleModePro.exe` (use *Run as administrator* only if a specific game itself runs elevated), check **Pre-Flight Readiness**, add your game profile, and click **Launch & Inject** or **Activate Selected**.
+4. Run `ConsoleModePro.exe` (use *Run as administrator* only if a specific game itself runs elevated), check **Ready Check**, add your game profile, and click **Launch Game** or **Apply Now**.
+
+---
+
+## In-Game Overlay Controls & Customization
+
+- **Quick Access Menu (`Alt + Insert` or `Guide + A` / `LB + RB + View`)**: Adjust target FPS lock, swap pacing modes, or click **Hide Overlay (Alt+O)** directly inside your game.
+- **Instant Show / Hide Hotkey (`Alt + O`)**: Toggles the in-game FPS bar on or off at any time without opening the menu.
+- **Starting Bar Style (Per Game)**: Choose **Compact Bar**, **Live Frame-Time Graph**, or **Hidden (Press Alt+O to show)** under **Display & Smoothness**.
+- **Global Off Switch**: Uncheck **Enable in-game overlay for all games** under **App Settings** to disable the overlay completely across all games.
+
+---
+
+## FSR 4 & Upscaler Boost (Optional — RX 6000 / RDNA 2)
+
+In **App Settings / FSR 4 & Upscaler Boost**, you can point `ConsoleModePro.exe` to your own local **OptiScaler** folder and **FSR 4 shader overrides** folder (including `exact`, `lossy`, `4.1.2l-exact`, and `4.1.2l-lossy` presets for RDNA 2 GPUs such as the Radeon RX 6600).
+
+- Safely deploys `dxgi.dll` + default `OptiScaler.ini` and `amd_fidelityfx_upscaler_dx12.dll` into single-player game folders (while automatically detecting read-only Windows `System32\amdxcffx64.dll` FSR 4 driver readiness).
+- Automatically blocks deployment if common online anti-cheat files/folders are detected.
+- Saves `.cmpro.orig` backups and a SHA-256 `.consolemode-upscaler-manifest.json` so **Restore Original Files** puts the game directory back cleanly in one click.
+
+---
+
+## Credits & Third-Party Ecosystem
+
+External community upscalers and shader overrides are **not bundled** inside `ConsoleModePro` releases (download them from upstream and point ConsoleMode Pro to their folders):
+
+- [**OptiScaler**](https://github.com/optiscaler/OptiScaler) & [**OptiScaler-BC250**](https://github.com/tuncer-scout24/OptiScaler-BC250) (GPL-3.0)
+- [**zgauthier2000/fsr4-shader-performance-overrides**](https://github.com/zgauthier2000/fsr4-shader-performance-overrides) (`r2` / `4.1.2l` RX 6000 `amdxcffx64.dll` overrides)
+- [**Rayekkk/FSR4Injector**](https://github.com/Rayekkk/FSR4Injector) (deployment & rollback workflow reference)
+
+See [NOTICE.md](./NOTICE.md) for complete third-party license details (including Dear ImGui and MinHook).
 
 ---
 
@@ -79,7 +111,7 @@ dotnet test ConsoleModePro.sln -c Release
 .\publish-release.ps1
 ```
 
-The build copies `ConsoleModePro.Hook.x64.dll` and `ConsoleModePro.Drivers.x64.dll` alongside `ConsoleModePro.exe` so the app can inject and pace DX11/DX12 games and toggle hardware VRR out of the box.
+The build copies `ConsoleModePro.Hook.x64.dll` and `ConsoleModePro.Drivers.x64.dll` alongside `ConsoleModePro.exe` so the app can inject and pace DX11/DX12/Vulkan/OpenGL games and toggle hardware VRR out of the box.
 
 ---
 

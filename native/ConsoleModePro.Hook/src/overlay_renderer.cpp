@@ -282,6 +282,23 @@ bool PollKeyboardHotkey() {
     return alt_down && insert_down;
 }
 
+bool PollHudToggleHotkey() {
+    const HWND fg = GetForegroundWindow();
+    if (fg == nullptr) {
+        return false;
+    }
+
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg_pid != GetCurrentProcessId()) {
+        return false;
+    }
+
+    const bool alt_down = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+    const bool o_down = (GetAsyncKeyState('O') & 0x8000) != 0;
+    return alt_down && o_down;
+}
+
 LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (g_menu_open_atomic.load(std::memory_order_relaxed)) {
         if (msg == WM_KEYDOWN && wParam == VK_ESCAPE) {
@@ -1002,7 +1019,7 @@ void DrawOverlayUi(
             ImGuiWindowFlags_NoResize |
             ImGuiWindowFlags_NoSavedSettings;
 
-        if (ImGui::Begin("ConsoleMode Pro  [Alt+Ins | Guide+A]", nullptr, kMenuFlags)) {
+        if (ImGui::Begin("ConsoleMode Pro  [Alt+Ins Menu | Alt+O Hide]", nullptr, kMenuFlags)) {
             ImGui::Text("API: %s   |   %.1f FPS   |   %.2f ms", ApiDisplayName(api), live_fps, live_ms);
             ImGui::Text("Avg: %.2f ms   P99: %.2f ms   Max: %.2f ms",
                 state.AvgMs(),
@@ -1044,16 +1061,16 @@ void DrawOverlayUi(
             }
 
             ImGui::Separator();
-            ImGui::TextUnformatted("Frame Pacing Mode");
-            DrawPacingButton("Hybrid", ipc::PacingMode::HybridWait, state, out_config_changed);
+            ImGui::TextUnformatted("Frame Limiter Style");
+            DrawPacingButton("Balanced", ipc::PacingMode::HybridWait, state, out_config_changed);
             ImGui::SameLine();
-            DrawPacingButton("Waitable", ipc::PacingMode::WaitableSwapChain, state, out_config_changed);
+            DrawPacingButton("Low-Latency", ipc::PacingMode::WaitableSwapChain, state, out_config_changed);
             ImGui::SameLine();
-            DrawPacingButton("Busy-Wait", ipc::PacingMode::BusyWait, state, out_config_changed);
+            DrawPacingButton("Max Smooth", ipc::PacingMode::BusyWait, state, out_config_changed);
 
             ImGui::Separator();
-            ImGui::TextUnformatted("Performance HUD");
-            if (ImGui::Button("Mini")) { state.SetHudMode(ipc::OverlayHudMode::Mini); }
+            ImGui::TextUnformatted("Performance Bar");
+            if (ImGui::Button("Compact")) { state.SetHudMode(ipc::OverlayHudMode::Mini); }
             ImGui::SameLine();
             if (ImGui::Button("Graph")) { state.SetHudMode(ipc::OverlayHudMode::Graph); }
             ImGui::SameLine();
@@ -1062,10 +1079,14 @@ void DrawOverlayUi(
             ImGui::Separator();
             const bool has_flip = (active_flags & ipc::FlagForceFlipModel) != 0u;
             const bool has_tearing = (active_flags & ipc::FlagAllowTearing) != 0u;
-            ImGui::Text("SwapChain: %s  |  Tearing: %s",
-                has_flip ? "Flip Model" : "Native",
+            ImGui::Text("Display Sync: %s  |  Tearing: %s",
+                has_flip ? "Flip Model" : "Default",
                 has_tearing ? "On" : "Off");
 
+            if (ImGui::Button("Hide Overlay (Alt+O)", ImVec2(-1.0f, 0.0f))) {
+                state.SetMenuOpen(false);
+                state.SetHudMode(ipc::OverlayHudMode::Hidden);
+            }
             if (ImGui::Button("Close Menu (Esc)", ImVec2(-1.0f, 0.0f))) {
                 state.SetMenuOpen(false);
             }
@@ -1082,6 +1103,7 @@ bool PollOverlayInputAndCheckVisibility(OverlayState& state, bool& out_menu_open
     const bool hotkey_down = PollKeyboardHotkey();
     const bool chord_down = PollControllerChord();
     state.UpdateToggleInputs(hotkey_down, chord_down);
+    state.UpdateHudToggleInput(PollHudToggleHotkey());
 
     out_menu_open = state.IsMenuOpen();
     g_menu_open_atomic.store(out_menu_open, std::memory_order_relaxed);

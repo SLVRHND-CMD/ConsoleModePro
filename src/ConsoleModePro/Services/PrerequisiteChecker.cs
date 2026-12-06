@@ -59,91 +59,91 @@ public sealed class PrerequisiteChecker
         List<PrerequisiteCheck> checks = [];
         NativeEngineStatus status = _nativeEngine.GetStatus();
 
-        // 1. Native hook DLL (required for any frame pacing).
+        // 1. Frame pacer engine DLL (required for frame rate limits and overlay).
         checks.Add(status.HookDllPresent
-            ? new("Hook Engine DLL", PrerequisiteStatus.Pass, $"{NativeEngineService.HookDllFileName} found.")
-            : new("Hook Engine DLL", PrerequisiteStatus.Fail, $"{NativeEngineService.HookDllFileName} missing next to ConsoleModePro.exe."));
+            ? new("Frame Pacer Engine", PrerequisiteStatus.Pass, "Ready to lock frame rates cleanly.")
+            : new("Frame Pacer Engine", PrerequisiteStatus.Fail, $"{NativeEngineService.HookDllFileName} is missing next to ConsoleModePro.exe."));
 
-        // 2. VRR drivers DLL (optional — only hardware VRR toggling depends on it).
+        // 2. GPU VRR driver helper (optional — only needed to auto-toggle FreeSync/G-Sync).
         checks.Add(_fileExists(_driversDllPath)
-            ? new("GPU Drivers DLL", PrerequisiteStatus.Pass, $"{NativeVrrProvider.DriversDllFileName} found.")
-            : new("GPU Drivers DLL", PrerequisiteStatus.Warn, $"{NativeVrrProvider.DriversDllFileName} missing — hardware VRR control disabled."));
+            ? new("GPU VRR Driver", PrerequisiteStatus.Pass, "Driver helper found.")
+            : new("GPU VRR Driver", PrerequisiteStatus.Warn, $"{NativeVrrProvider.DriversDllFileName} is missing — FreeSync / G-Sync won't auto-toggle."));
 
-        // 3. Shared-memory IPC channel.
+        // 3. App-to-game connection channel.
         checks.Add(status.IpcInitialized
-            ? new("Shared-Memory IPC", PrerequisiteStatus.Pass, "IPC channel online.")
-            : new("Shared-Memory IPC", PrerequisiteStatus.Warn, "IPC not initialized yet — will retry on first attach."));
+            ? new("App Connection", PrerequisiteStatus.Pass, "Live link ready.")
+            : new("App Connection", PrerequisiteStatus.Warn, "Standby — connects automatically when you launch a game."));
 
-        // 4. Elevation.
+        // 4. Windows permissions.
         checks.Add(_isElevated()
-            ? new("Administrator", PrerequisiteStatus.Pass, "Running elevated — can attach to elevated games.")
-            : new("Administrator", PrerequisiteStatus.Warn, "Not elevated — games running as Administrator cannot be injected."));
+            ? new("Admin Permissions", PrerequisiteStatus.Pass, "Running as Administrator (works with elevated games).")
+            : new("Admin Permissions", PrerequisiteStatus.Warn, "Standard mode — games started as Administrator can't be attached."));
 
-        // 5. Display capability.
+        // 5. Monitor refresh rate capability.
         DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
         checks.Add(caps.MaxRefreshRateHz >= 119
-            ? new("Display", PrerequisiteStatus.Pass, $"{caps.Width}×{caps.Height}, max {caps.MaxRefreshRateHz}Hz — 60/40/30 FPS ready.")
-            : new("Display", PrerequisiteStatus.Warn, $"Max {caps.MaxRefreshRateHz}Hz — 120Hz+ needed for even 40 FPS pacing."));
+            ? new("Monitor Refresh Rate", PrerequisiteStatus.Pass, $"{caps.Width}×{caps.Height}, up to {caps.MaxRefreshRateHz}Hz — 60 / 40 / 30 FPS ready.")
+            : new("Monitor Refresh Rate", PrerequisiteStatus.Warn, $"Up to {caps.MaxRefreshRateHz}Hz — 120Hz+ needed for smooth 40 FPS."));
 
-        // 6. Hardware VRR.
+        // 6. FreeSync / G-Sync capability.
         bool wantsVrr = profile?.SyncStrategy == SyncStrategy.Vrr;
         if (_vrrProvider.IsSupported)
         {
-            checks.Add(new("Hardware VRR", PrerequisiteStatus.Pass,
+            checks.Add(new("FreeSync / G-Sync", PrerequisiteStatus.Pass,
                 $"{_vrrProvider.ProviderSummary} ({(_vrrProvider.IsVrrEnabled() ? "On" : "Off")})."));
         }
         else
         {
-            checks.Add(new("Hardware VRR",
+            checks.Add(new("FreeSync / G-Sync",
                 wantsVrr ? PrerequisiteStatus.Warn : PrerequisiteStatus.Pass,
                 wantsVrr
-                    ? $"{_vrrProvider.ProviderSummary} — profile requests VRR; toggle it manually in your GPU panel."
-                    : $"{_vrrProvider.ProviderSummary} — not needed for Fixed Integer Refresh."));
+                    ? $"{_vrrProvider.ProviderSummary} — profile wants FreeSync / G-Sync; enable it in your GPU app."
+                    : $"{_vrrProvider.ProviderSummary} — not needed when matching monitor Hz."));
         }
 
         if (profile is null)
         {
-            checks.Add(new("Game Profile", PrerequisiteStatus.Warn, "Select or add a game profile."));
+            checks.Add(new("Game Profile", PrerequisiteStatus.Warn, "Select or add a game first."));
             return new PrerequisiteReport(checks);
         }
 
-        // 7. Profile sanity.
+        // 7. Profile check.
         string exeName = NativeEngineService.NormalizeExeName(profile.ExeName);
         if (_nativeEngine.IsProtectedExecutable(exeName))
         {
-            checks.Add(new("Game Profile", PrerequisiteStatus.Fail, $"'{exeName}' is a protected executable."));
+            checks.Add(new("Game Profile", PrerequisiteStatus.Fail, $"'{exeName}' is a protected Windows/system app."));
         }
         else if (profile.TargetFpsMode == TargetFpsMode.Off)
         {
-            checks.Add(new("Game Profile", PrerequisiteStatus.Warn, "Target FPS is Off — nothing will be applied."));
+            checks.Add(new("Game Profile", PrerequisiteStatus.Warn, "Target FPS is Off — nothing will be changed."));
         }
         else if (!caps.IsModeSupported(profile.TargetFpsMode, profile.SyncStrategy))
         {
             checks.Add(new("Game Profile", PrerequisiteStatus.Fail,
-                $"Display cannot run {profile.TargetFpsMode} with {profile.SyncStrategy}."));
+                $"Your monitor doesn't support {profile.TargetFpsMode} with {profile.SyncStrategy}."));
         }
         else
         {
-            checks.Add(new("Game Profile", PrerequisiteStatus.Pass, $"{profile.DisplayName} profile is valid."));
+            checks.Add(new("Game Profile", PrerequisiteStatus.Pass, $"{profile.DisplayName} is ready."));
         }
 
-        // 8. Game executable path (needed only for Launch & Inject).
+        // 8. Game executable location (needed for Launch Game).
         if (string.IsNullOrWhiteSpace(profile.ExePath))
         {
-            checks.Add(new("Game Path", PrerequisiteStatus.Warn, "Not set — launch the game yourself or use 'Set Game Path…'."));
+            checks.Add(new("Game Location", PrerequisiteStatus.Warn, "Not set — start the game yourself or click 'Locate Game…'."));
         }
         else
         {
             (bool pathOk, string pathMessage) = GameLauncher.ValidateLaunchPath(profile, _fileExists);
-            checks.Add(new("Game Path", pathOk ? PrerequisiteStatus.Pass : PrerequisiteStatus.Fail, pathMessage));
+            checks.Add(new("Game Location", pathOk ? PrerequisiteStatus.Pass : PrerequisiteStatus.Fail, pathMessage));
         }
 
-        // 9. Game process state.
+        // 9. Running status.
         bool running = _launcher.IsProcessRunning(exeName);
         bool attached = running && status.IsReceivingTelemetry;
-        checks.Add(new("Game Process", PrerequisiteStatus.Pass,
-            attached ? $"{exeName} running — hook attached ({status.DetectedApi})."
-            : running ? $"{exeName} running — press Activate to inject."
+        checks.Add(new("Game Status", PrerequisiteStatus.Pass,
+            attached ? $"{exeName} running — connected ({status.DetectedApi})."
+            : running ? $"{exeName} running — click Apply Now to connect."
             : $"{exeName} not running — ready to launch."));
 
         return new PrerequisiteReport(checks);

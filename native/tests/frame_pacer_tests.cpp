@@ -361,6 +361,41 @@ void TestPresentArbiter() {
     Expect(arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 10500, 0), "DX11 allowed immediately after Reset");
 }
 
+void TestOverlayHudToggleAndInitialMode() {
+    using namespace consolemode;
+
+    OverlayState s;
+
+    // 1. Host sets overlay enabled starting Hidden; user presses Alt+O -> restores Mini; hold doesn't flicker
+    s.SyncFromHostConfig(1, 60, 1, ipc::PacingMode::HybridWait, true, ipc::OverlayHudMode::Hidden);
+    Expect(s.IsOverlayEnabled(), "Overlay enabled on host sync");
+    Expect(s.HudMode() == ipc::OverlayHudMode::Hidden, "Respects host Hidden start mode");
+
+    Expect(s.UpdateHudToggleInput(true), "First Alt+O rising edge handled");
+    Expect(s.HudMode() == ipc::OverlayHudMode::Mini, "Alt+O restores Mini when started Hidden");
+    Expect(!s.UpdateHudToggleInput(true), "Holding Alt+O does not toggle repeatedly");
+    Expect(!s.UpdateHudToggleInput(false), "Releasing Alt+O leaves state intact");
+
+    // 2. Host updates FPS/pacing while initial HUD mode stays Hidden -> preserves user's in-game Alt+O Mini state
+    s.SyncFromHostConfig(2, 40, 1, ipc::PacingMode::BusyWait, true, ipc::OverlayHudMode::Hidden);
+    Expect(s.HudMode() == ipc::OverlayHudMode::Mini, "Host FPS update keeps in-game toggled HUD");
+
+    // 3. Alt+O while menu is open closes menu AND hides HUD together
+    s.SetMenuOpen(true);
+    s.SetHudMode(ipc::OverlayHudMode::Graph);
+    Expect(s.UpdateHudToggleInput(true), "Alt+O hides menu and Graph HUD");
+    Expect(!s.IsMenuOpen() && s.HudMode() == ipc::OverlayHudMode::Hidden, "Menu closed and HUD Hidden");
+    s.UpdateHudToggleInput(false);
+
+    // 4. Alt+O again restores previous visible HUD mode (Graph)
+    Expect(s.UpdateHudToggleInput(true), "Alt+O restores previous HUD mode");
+    Expect(s.HudMode() == ipc::OverlayHudMode::Graph, "Restored Graph HUD mode");
+
+    // 5. Explicit host HUD mode change applies immediately
+    s.SyncFromHostConfig(3, 40, 1, ipc::PacingMode::BusyWait, true, ipc::OverlayHudMode::Mini);
+    Expect(s.HudMode() == ipc::OverlayHudMode::Mini, "Changing initial HUD mode from host applies Mini");
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +406,7 @@ int main() {
     TestOverlayState();
     TestVrrController();
     TestPresentArbiter();
+    TestOverlayHudToggleAndInitialMode();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";

@@ -33,7 +33,7 @@ public sealed class TrayManager : IDisposable
         _openMenuItem = new Forms.ToolStripMenuItem("Open ConsoleMode Pro");
         _openMenuItem.Click += (_, _) => onOpenRequested();
 
-        _deactivateMenuItem = new Forms.ToolStripMenuItem("Deactivate Session")
+        _deactivateMenuItem = new Forms.ToolStripMenuItem("Stop Session")
         {
             Enabled = false
         };

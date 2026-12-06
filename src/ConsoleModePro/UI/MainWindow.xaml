@@ -38,7 +38,7 @@
                                FontSize="20"
                                FontWeight="Bold"
                                Foreground="{StaticResource TextPrimaryBrush}" />
-                    <TextBlock Text="Native DX11 / DX12 / Vulkan / OpenGL Pacer"
+                    <TextBlock Text="Smooth FPS &amp; Display Manager"
                                FontSize="12"
                                Foreground="{StaticResource TextSecondaryBrush}" />
                 </StackPanel>
@@ -110,7 +110,7 @@
                         Margin="0,10,0,8">
                     <StackPanel>
                         <TextBlock x:Name="MonitorSummaryText"
-                                   Text="Display: Detecting..."
+                                   Text="Monitor: Checking..."
                                    FontSize="12"
                                    FontWeight="SemiBold"
                                    Foreground="{StaticResource TextPrimaryBrush}" />
@@ -138,19 +138,19 @@
                                      Fill="{StaticResource SuccessBrush}"
                                      VerticalAlignment="Center"
                                      Margin="0,0,7,0" />
-                            <TextBlock Text="Native Hook Engine"
+                            <TextBlock Text="Frame Pacer"
                                        FontSize="12"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}" />
                         </StackPanel>
                         <TextBlock x:Name="EngineStatusDetail"
-                                   Text="Checking ConsoleModePro.Hook.x64.dll..."
+                                   Text="Checking pacer files..."
                                    FontSize="11"
                                    Foreground="{StaticResource TextSecondaryBrush}"
                                    TextWrapping="Wrap"
                                    Margin="0,4,0,0" />
                         <TextBlock x:Name="EngineTelemetryText"
-                                   Text="Telemetry: Idle"
+                                   Text="Live FPS: Idle"
                                    FontSize="11"
                                    Foreground="{StaticResource TextMutedBrush}"
                                    Margin="0,4,0,0" />
@@ -194,7 +194,7 @@
                     </StackPanel>
                     <Button x:Name="LaunchGameButton"
                             Grid.Column="1"
-                            Content="▶ Launch &amp; Inject"
+                            Content="▶ Launch Game"
                             Style="{StaticResource PrimaryButtonStyle}"
                             Padding="16,9"
                             Margin="0,0,8,0"
@@ -203,7 +203,7 @@
                     <Button x:Name="ActivateToggleButton"
                             Grid.Column="2"
                             ToolTip="Inject into the selected game if it is already running."
-                            Content="Activate Selected"
+                            Content="Apply Now"
                             Style="{StaticResource PrimaryButtonStyle}"
                             Padding="16,9"
                             Click="ActivateToggleButton_Click" />
@@ -230,22 +230,22 @@
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal">
                                         <Ellipse x:Name="PreflightSummaryDot" Width="10" Height="10" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
-                                        <TextBlock Text="Pre-Flight Readiness" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                        <TextBlock Text="Ready Check" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
                                     </StackPanel>
                                     <TextBlock x:Name="PreflightSummaryText"
-                                               Text="Checking prerequisites..."
+                                               Text="Checking system..."
                                                FontSize="12"
                                                Foreground="{StaticResource TextSecondaryBrush}"
                                                Margin="0,2,0,0" />
                                 </StackPanel>
                                 <Button x:Name="SetGamePathButton"
                                         Grid.Column="1"
-                                        Content="Set Game Path…"
+                                        Content="Locate Game…"
                                         Style="{StaticResource BaseButtonStyle}"
                                         Margin="0,0,8,0"
                                         Click="SetGamePathButton_Click" />
                                 <Button Grid.Column="2"
-                                        Content="Re-check"
+                                        Content="Refresh"
                                         Style="{StaticResource BaseButtonStyle}"
                                         Click="RecheckButton_Click" />
                             </Grid>
@@ -280,13 +280,13 @@
                                        FontSize="14"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}" />
-                            <TextBlock Text="Native sub-millisecond DX11 / DX12 / Vulkan / OpenGL pacing — zero RTSS required."
+                            <TextBlock Text="Locks frame pacing cleanly inside the game for console-like smoothness."
                                        FontSize="12"
                                        Foreground="{StaticResource TextSecondaryBrush}"
                                        Margin="0,2,0,12" />
 
                             <WrapPanel>
-                                <RadioButton x:Name="Mode60Radio" Content="60 FPS (Performance)" GroupName="FpsMode" Margin="0,0,12,8" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
+                                <RadioButton x:Name="Mode60Radio" Content="60 FPS (Smooth)" GroupName="FpsMode" Margin="0,0,12,8" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
                                 <RadioButton x:Name="Mode40Radio" Content="40 FPS (Balanced)" GroupName="FpsMode" Margin="0,0,12,8" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
                                 <RadioButton x:Name="Mode30Radio" Content="30 FPS (Cinematic)" GroupName="FpsMode" Margin="0,0,12,8" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
                                 <RadioButton x:Name="ModeCustomRadio" Content="Custom FPS" GroupName="FpsMode" Margin="0,0,12,8" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
@@ -314,47 +314,132 @@
                             Padding="16"
                             Margin="0,0,0,12">
                         <StackPanel>
-                            <TextBlock Text="Native Engine &amp; Display Sync"
+                            <TextBlock Text="Display &amp; Smoothness"
                                        FontSize="14"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        Margin="0,0,0,10" />
 
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                <RadioButton x:Name="SyncFixedRadio" Content="Fixed Integer Refresh (e.g. 120Hz / 60Hz)" GroupName="SyncMode" Margin="0,0,16,0" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
-                                <RadioButton x:Name="SyncVrrRadio" Content="Keep VRR (G-Sync / FreeSync)" GroupName="SyncMode" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
+                                <RadioButton x:Name="SyncFixedRadio" Content="Lock Monitor Refresh (e.g. 120Hz / 60Hz)" GroupName="SyncMode" Margin="0,0,16,0" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
+                                <RadioButton x:Name="SyncVrrRadio" Content="Use Variable Refresh (G-Sync / FreeSync)" GroupName="SyncMode" Foreground="{StaticResource TextPrimaryBrush}" Checked="ProfileOptionChanged" />
                             </StackPanel>
 
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                <TextBlock Text="Pacing Algorithm:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" />
-                                <ComboBox x:Name="PacingModeCombo" Width="210" SelectionChanged="PacingModeCombo_SelectionChanged">
-                                    <ComboBoxItem Content="Hybrid Sleep + Spin-Wait" Tag="HybridWait" />
-                                    <ComboBoxItem Content="Waitable SwapChain" Tag="WaitableSwapChain" />
-                                    <ComboBoxItem Content="Busy-Wait (Ultra-Low Jitter)" Tag="BusyWait" />
+                                <TextBlock Text="Frame timing mode:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" Width="135" />
+                                <ComboBox x:Name="PacingModeCombo" Width="240" SelectionChanged="PacingModeCombo_SelectionChanged">
+                                    <ComboBoxItem Content="Balanced (Recommended)" Tag="HybridWait" />
+                                    <ComboBoxItem Content="Low-Latency (Sync to Monitor)" Tag="WaitableSwapChain" />
+                                    <ComboBoxItem Content="Max Smoothness (Extra CPU)" Tag="BusyWait" />
                                 </ComboBox>
                             </StackPanel>
 
-                            <CheckBox x:Name="ForceFlipModelCheck" Content="Upgrade DX11 swapchains to Flip Model (FLIP_DISCARD)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
-                            <CheckBox x:Name="AllowTearingCheck" Content="Allow tearing flag (low-latency borderless VRR)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
-                            <CheckBox x:Name="EnableOverlayCheck" Content="Enable in-game Quick Access Overlay (Alt+Insert / Guide+A / LB+RB+View)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
-                            <CheckBox x:Name="AutoApplyCheck" Content="Auto-attach and apply when this game launches" Foreground="{StaticResource TextPrimaryBrush}" Click="ProfileOptionChanged" />
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                <TextBlock Text="Starting overlay bar:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" Width="135" />
+                                <ComboBox x:Name="OverlayHudModeCombo" Width="240" SelectionChanged="OverlayHudModeCombo_SelectionChanged">
+                                    <ComboBoxItem Content="Compact Bar (FPS + Timing)" Tag="Mini" />
+                                    <ComboBoxItem Content="Live Frame-Time Graph" Tag="Graph" />
+                                    <ComboBoxItem Content="Hidden (Press Alt+O to show)" Tag="Hidden" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <CheckBox x:Name="ForceFlipModelCheck" Content="Modernize older DX11 games for smoother frame delivery" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
+                            <CheckBox x:Name="AllowTearingCheck" Content="Lower input lag with FreeSync / G-Sync (allows screen tearing)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
+                            <CheckBox x:Name="EnableOverlayCheck" Content="Allow in-game quick menu &amp; FPS bar (Alt+Insert menu, Alt+O hide/show)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="ProfileOptionChanged" />
+                            <CheckBox x:Name="AutoApplyCheck" Content="Turn on automatically when this game starts" Foreground="{StaticResource TextPrimaryBrush}" Click="ProfileOptionChanged" />
                         </StackPanel>
                     </Border>
 
-                    <!-- Global Settings Card -->
+                    <!-- FSR 4 & Upscaler Boost Card -->
+                    <Border Background="{StaticResource BgCardBrush}"
+                            BorderBrush="{StaticResource BorderSubtleBrush}"
+                            BorderThickness="1"
+                            CornerRadius="10"
+                            Padding="16"
+                            Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="FSR 4 &amp; Upscaler Boost (Optional)"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                       Margin="0,0,0,6" />
+                            <TextBlock Text="Safely copy user-supplied OptiScaler and RX 6000 FSR 4 shader overrides into this game's folder (backs up originals automatically). Avoid in online anti-cheat games."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,8" />
+
+                            <TextBlock x:Name="UpscalerStatusText"
+                                       Text="Select a game with a located folder to inspect upscaler files."
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Margin="0,0,0,8" />
+
+                            <CheckBox x:Name="EnableOptiScalerCheck"
+                                      Content="Copy OptiScaler bridge (dxgi.dll) into this game folder"
+                                      Foreground="{StaticResource TextPrimaryBrush}"
+                                      Margin="0,0,0,8"
+                                      Click="ProfileOptionChanged" />
+
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
+                                <TextBlock Text="FSR 4 shader preset:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" Width="135" />
+                                <ComboBox x:Name="Fsr4OverrideCombo" Width="280" SelectionChanged="Fsr4OverrideCombo_SelectionChanged">
+                                    <ComboBoxItem Content="None (Keep game's built-in upscaler)" Tag="None" />
+                                    <ComboBoxItem Content="RX 6000 Balanced Quality (r2 Exact)" Tag="R2Exact" />
+                                    <ComboBoxItem Content="RX 6000 Extra Performance (r2 Lossy)" Tag="R2Lossy" />
+                                    <ComboBoxItem Content="RX 6000 Lite Quality (4.1.2l Exact)" Tag="LiteExact" />
+                                    <ComboBoxItem Content="RX 6000 Lite Max FPS (4.1.2l Lossy)" Tag="LiteLossy" />
+                                    <ComboBoxItem Content="Custom FSR 4 DLL File…" Tag="CustomFile" />
+                                </ComboBox>
+                            </StackPanel>
+
+                            <StackPanel x:Name="CustomFsr4Panel" Orientation="Horizontal" Margin="0,0,0,8" Visibility="Collapsed">
+                                <TextBlock Text="Custom DLL:" VerticalAlignment="Center" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,8,0" Width="135" />
+                                <TextBox x:Name="CustomFsr4TextBox" Width="220" IsReadOnly="True" VerticalContentAlignment="Center" Margin="0,0,8,0" />
+                                <Button Content="Browse…" Style="{StaticResource BaseButtonStyle}" Click="BrowseCustomFsr4Button_Click" />
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Button Content="Set OptiScaler Folder…" Style="{StaticResource BaseButtonStyle}" Margin="0,0,8,0" Click="SetOptiScalerFolderButton_Click" />
+                                <Button Content="Set FSR 4 Overrides Folder…" Style="{StaticResource BaseButtonStyle}" Click="SetFsr4FolderButton_Click" />
+                            </StackPanel>
+
+                            <TextBlock x:Name="OptiScalerLibraryText"
+                                       Text="OptiScaler folder: Not set"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,0,2" />
+                            <TextBlock x:Name="Fsr4LibraryText"
+                                       Text="FSR 4 overrides folder: Not set"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       FontSize="11.5"
+                                       TextTrimming="CharacterEllipsis"
+                                       Margin="0,0,0,10" />
+
+                            <StackPanel Orientation="Horizontal">
+                                <Button x:Name="ApplyUpscalerButton" Content="Apply FSR 4 Files" Style="{StaticResource BaseButtonStyle}" Margin="0,0,8,0" Click="ApplyUpscalerButton_Click" />
+                                <Button x:Name="RestoreUpscalerButton" Content="Restore Original Files" Style="{StaticResource BaseButtonStyle}" Click="RestoreUpscalerButton_Click" />
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- App Settings Card -->
                     <Border Background="{StaticResource BgCardBrush}"
                             BorderBrush="{StaticResource BorderSubtleBrush}"
                             BorderThickness="1"
                             CornerRadius="10"
                             Padding="16">
                         <StackPanel>
-                            <TextBlock Text="Global Settings"
+                            <TextBlock Text="App Settings"
                                        FontSize="14"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}"
                                        Margin="0,0,0,10" />
                             <CheckBox x:Name="StartWithWindowsCheck" Content="Start ConsoleMode Pro with Windows (minimized to tray)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="GlobalOptionChanged" />
-                            <CheckBox x:Name="RestoreRefreshCheck" Content="Restore desktop refresh rate on game exit" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10" Click="GlobalOptionChanged" />
+                            <CheckBox x:Name="RestoreRefreshCheck" Content="Return monitor refresh rate to normal when a game closes" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,6" Click="GlobalOptionChanged" />
+                            <CheckBox x:Name="GlobalOverlayEnableCheck" Content="Enable in-game overlay for all games (uncheck to turn off completely)" Foreground="{StaticResource TextPrimaryBrush}" Margin="0,0,0,10" Click="GlobalOptionChanged" />
                             <Button Content="Open Logs Folder" Style="{StaticResource BaseButtonStyle}" HorizontalAlignment="Left" Click="OpenLogsButton_Click" />
                         </StackPanel>
                     </Border>
@@ -374,8 +459,8 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
-                                    <TextBlock Text="Live Activity" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
-                                    <TextBlock Text="Launch, injection, hook, display and VRR events in real time."
+                                    <TextBlock Text="Recent Activity" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock Text="Game launches, frame pacing, and monitor changes appear here."
                                                FontSize="12"
                                                Foreground="{StaticResource TextSecondaryBrush}" />
                                 </StackPanel>

@@ -11,6 +11,7 @@ using Microsoft.Win32;
 using Brush = System.Windows.Media.Brush;
 using MessageBox = System.Windows.MessageBox;
 using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
+using OpenFolderDialog = Microsoft.Win32.OpenFolderDialog;
 
 namespace ConsoleModePro.UI;
 
@@ -60,6 +61,7 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<ProfileItemViewModel> _profileItems = [];
     private readonly DispatcherTimer _telemetryTimer;
     private readonly IGameLauncher _gameLauncher;
+    private readonly IUpscalerManager _upscalerManager;
     private readonly PrerequisiteChecker _preflight;
     private readonly ObservableCollection<PreflightItemViewModel> _preflightItems = [];
     private readonly ObservableCollection<ActivityItemViewModel> _activityItems = [];
@@ -82,6 +84,7 @@ public partial class MainWindow : Window
         SessionOrchestrator orchestrator,
         IAppLogger logger,
         IGameLauncher gameLauncher,
+        IUpscalerManager upscalerManager,
         Action openLogsAction)
     {
         InitializeComponent();
@@ -96,6 +99,7 @@ public partial class MainWindow : Window
         _logger = logger;
         _openLogsAction = openLogsAction;
         _gameLauncher = gameLauncher;
+        _upscalerManager = upscalerManager;
         _preflight = new PrerequisiteChecker(_nativeEngine, _displayService, _vrrProvider, _gameLauncher);
 
         _config = _configStore.LoadConfig();
@@ -195,6 +199,7 @@ public partial class MainWindow : Window
         RefreshDisplayCapabilities();
         RefreshEngineStatus();
         RefreshPreflight();
+        RefreshUpscalerInspection();
     }
 
     private void RefreshPreflight()
@@ -234,9 +239,9 @@ public partial class MainWindow : Window
         PreflightSummaryDot.Fill = (Brush)FindResource(StatusBrushKey(overall));
         PreflightSummaryText.Text = overall switch
         {
-            PrerequisiteStatus.Pass => "All systems go — ready to launch.",
-            PrerequisiteStatus.Warn => $"Ready with {report.WarningCount} warning(s).",
-            _ => $"{report.FailureCount} blocking issue(s) — fix before launching."
+            PrerequisiteStatus.Pass => "Everything looks good — ready to play.",
+            PrerequisiteStatus.Warn => $"Ready to play ({report.WarningCount} note(s)).",
+            _ => $"{report.FailureCount} item(s) need attention before launching."
         };
 
         SetGamePathButton.IsEnabled = profile is not null;
@@ -296,6 +301,7 @@ public partial class MainWindow : Window
         _configStore.SaveConfig(_config);
         _logger.Info("PreFlight", $"Game path for {profile.DisplayName} set to '{profile.ExePath}'.");
         RefreshPreflight();
+        RefreshUpscalerInspection();
     }
 
     private async void LaunchGameButton_Click(object sender, RoutedEventArgs e)
@@ -340,7 +346,7 @@ public partial class MainWindow : Window
             _launchCts?.Dispose();
             _launchCts = null;
             _launchInProgress = false;
-            LaunchGameButton.Content = "▶ Launch & Inject";
+            LaunchGameButton.Content = "▶ Launch Game";
             if (!Dispatcher.HasShutdownStarted && IsLoaded)
             {
                 RefreshEngineStatus();
@@ -371,10 +377,10 @@ public partial class MainWindow : Window
     private void RefreshDisplayCapabilities()
     {
         DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
-        MonitorSummaryText.Text = $"Display: {caps.Width}×{caps.Height} @ {caps.CurrentRefreshRateHz}Hz";
+        MonitorSummaryText.Text = $"Monitor: {caps.Width}×{caps.Height} at {caps.CurrentRefreshRateHz}Hz";
         string fpsSummary = caps.Supports40Fps
-            ? $"Max {caps.MaxRefreshRateHz}Hz • 60 / 40 / 30 / Custom FPS ready"
-            : $"Max {caps.MaxRefreshRateHz}Hz • 60 / 30 / Custom FPS ready (120Hz+ needed for 40 FPS)";
+            ? $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 40 / 30 / Custom FPS ready"
+            : $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 30 / Custom FPS ready (120Hz+ needed for 40 FPS)";
         string vrrSummary = _vrrProvider.IsSupported
             ? $"{_vrrProvider.ProviderSummary}: {(_vrrProvider.IsVrrEnabled() ? "On" : "Off")}"
             : _vrrProvider.ProviderSummary;
@@ -390,8 +396,8 @@ public partial class MainWindow : Window
         {
             _lastTelemetryOnline = false;
             EngineStatusDot.Fill = (Brush)FindResource("WarningBrush");
-            EngineStatusDetail.Text = "ConsoleModePro.Hook.x64.dll missing — build native C++ hook first.";
-            EngineTelemetryText.Text = "Telemetry: Unavailable";
+            EngineStatusDetail.Text = "Frame pacer DLL missing next to ConsoleModePro.exe.";
+            EngineTelemetryText.Text = "Live FPS: Unavailable";
             return;
         }
 
@@ -403,8 +409,8 @@ public partial class MainWindow : Window
         if (status.IsReceivingTelemetry && status.ActiveFlags != NativeFeatureFlags.None)
         {
             List<string> active = [];
-            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Flip Model");
-            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Tearing");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Smooth Flip");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Low-Lag VRR");
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.EnableOverlay)) active.Add("Overlay");
             if (active.Count > 0)
             {
@@ -417,21 +423,21 @@ public partial class MainWindow : Window
             _lastTelemetryOnline = status.IsReceivingTelemetry;
             if (status.IsReceivingTelemetry)
             {
-                _logger.Info("Engine", $"Hook telemetry online — PID {status.HookedPid}, API {status.DetectedApi}{featureLabel}.");
+                _logger.Info("Engine", $"Game connected — PID {status.HookedPid}, {status.DetectedApi}{featureLabel}.");
             }
             else
             {
-                _logger.Info("Engine", "Hook telemetry stopped (game exited or session cleared).");
+                _logger.Info("Engine", "Game disconnected (session cleared or game closed).");
             }
         }
 
         EngineStatusDetail.Text = status.IsReceivingTelemetry
-            ? $"Hook attached (PID {status.HookedPid}) • API: {status.DetectedApi}{featureLabel}"
-            : "Hook DLL ready (DX11 / DX12 / Vulkan / OpenGL) • Shared-Memory IPC online";
+            ? $"Connected ({status.DetectedApi}){featureLabel}"
+            : "Ready — waiting for a game to start";
 
         EngineTelemetryText.Text = status.IsReceivingTelemetry
-            ? $"Live: {status.LiveFps:0.0} FPS ({status.LastFrameTimeMs:0.00} ms)"
-            : "Telemetry: Waiting for game";
+            ? $"Live FPS: {status.LiveFps:0.0} ({status.LastFrameTimeMs:0.00} ms)"
+            : "Live FPS: Idle";
     }
 
     private void LoadGlobalSettingsUi()
@@ -439,7 +445,9 @@ public partial class MainWindow : Window
         _suppressUiEvents = true;
         StartWithWindowsCheck.IsChecked = _startupService.IsStartWithWindowsEnabled();
         RestoreRefreshCheck.IsChecked = _config.Global.RestoreRefreshRateOnExit;
+        GlobalOverlayEnableCheck.IsChecked = _config.Global.EnableInGameOverlay;
         _suppressUiEvents = false;
+        LoadLibraryStatusUi();
     }
 
     private void ReloadProfilesList(int selectIndex = -1)
@@ -473,6 +481,7 @@ public partial class MainWindow : Window
         if (profile is null)
         {
             _suppressUiEvents = false;
+            RefreshUpscalerInspection();
             return;
         }
 
@@ -491,12 +500,20 @@ public partial class MainWindow : Window
         SyncVrrRadio.IsChecked = profile.SyncStrategy == SyncStrategy.Vrr;
 
         PacingModeCombo.SelectedIndex = (int)profile.PacingMode;
+        OverlayHudModeCombo.SelectedIndex = Math.Clamp((int)profile.DefaultOverlayHudMode, 0, 2);
         ForceFlipModelCheck.IsChecked = profile.ForceFlipModel;
         AllowTearingCheck.IsChecked = profile.AllowTearing;
         EnableOverlayCheck.IsChecked = profile.EnableOverlay;
         AutoApplyCheck.IsChecked = profile.AutoApply;
+        EnableOptiScalerCheck.IsChecked = profile.EnableOptiScaler;
+        Fsr4OverrideCombo.SelectedIndex = Math.Clamp((int)profile.Fsr4OverrideVariant, 0, 5);
+        CustomFsr4TextBox.Text = profile.CustomFsr4DllPath;
+        CustomFsr4Panel.Visibility = profile.Fsr4OverrideVariant == Fsr4OverrideVariant.CustomFile
+            ? Visibility.Visible
+            : Visibility.Collapsed;
 
         _suppressUiEvents = false;
+        RefreshUpscalerInspection();
     }
 
     private void ProfilesListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -592,10 +609,22 @@ public partial class MainWindow : Window
             profile.PacingMode = (NativePacingMode)PacingModeCombo.SelectedIndex;
         }
 
+        if (OverlayHudModeCombo.SelectedIndex >= 0)
+        {
+            profile.DefaultOverlayHudMode = (NativeOverlayHudMode)OverlayHudModeCombo.SelectedIndex;
+        }
+
         profile.ForceFlipModel = ForceFlipModelCheck.IsChecked == true;
         profile.AllowTearing = AllowTearingCheck.IsChecked == true;
         profile.EnableOverlay = EnableOverlayCheck.IsChecked == true;
         profile.AutoApply = AutoApplyCheck.IsChecked == true;
+        profile.EnableOptiScaler = EnableOptiScalerCheck.IsChecked == true;
+        if (Fsr4OverrideCombo.SelectedIndex >= 0)
+        {
+            profile.Fsr4OverrideVariant = (Fsr4OverrideVariant)Fsr4OverrideCombo.SelectedIndex;
+        }
+
+        profile.CustomFsr4DllPath = CustomFsr4TextBox.Text?.Trim() ?? string.Empty;
 
         _configStore.SaveConfig(_config);
         _orchestrator.SyncWatchedProcesses();
@@ -614,7 +643,9 @@ public partial class MainWindow : Window
 
         _startupService.SetStartWithWindows(StartWithWindowsCheck.IsChecked == true);
         _config.Global.RestoreRefreshRateOnExit = RestoreRefreshCheck.IsChecked == true;
+        _config.Global.EnableInGameOverlay = GlobalOverlayEnableCheck.IsChecked == true;
         _configStore.SaveConfig(_config);
+        _orchestrator.RefreshActiveGlobalSettings();
     }
 
     private void ActivateToggleButton_Click(object sender, RoutedEventArgs e)
@@ -639,9 +670,178 @@ public partial class MainWindow : Window
 
     private void UpdateSessionBanner(SessionState state, string message)
     {
-        SessionHeadlineText.Text = state == SessionState.Idle ? "Ready" : "Session Active";
+        SessionHeadlineText.Text = state == SessionState.Idle ? "Ready" : "Active";
         SessionDetailText.Text = message;
-        ActivateToggleButton.Content = state == SessionState.Idle ? "Activate Selected" : "Deactivate";
+        ActivateToggleButton.Content = state == SessionState.Idle ? "Apply Now" : "Stop Session";
         RefreshPreflight();
+    }
+
+    private void OverlayHudModeCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_suppressUiEvents)
+        {
+            return;
+        }
+
+        SaveEditorToSelectedProfile();
+    }
+
+    private void Fsr4OverrideCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (CustomFsr4Panel is null || Fsr4OverrideCombo is null)
+        {
+            return;
+        }
+
+        bool isCustom = Fsr4OverrideCombo.SelectedIndex == (int)Fsr4OverrideVariant.CustomFile;
+        CustomFsr4Panel.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+        if (_suppressUiEvents)
+        {
+            return;
+        }
+
+        SaveEditorToSelectedProfile();
+        RefreshUpscalerInspection();
+    }
+
+    private void BrowseCustomFsr4Button_Click(object sender, RoutedEventArgs e)
+    {
+        GameProfile? profile = SelectedProfile;
+        if (profile is null)
+        {
+            return;
+        }
+
+        var dlg = new OpenFileDialog
+        {
+            Title = "Select custom amd_fidelityfx_upscaler_dx12.dll file",
+            Filter = "DLL files (*.dll)|*.dll|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+
+        if (dlg.ShowDialog(this) == true)
+        {
+            CustomFsr4TextBox.Text = dlg.FileName;
+            Fsr4OverrideCombo.SelectedIndex = (int)Fsr4OverrideVariant.CustomFile;
+            CustomFsr4Panel.Visibility = Visibility.Visible;
+            SaveEditorToSelectedProfile();
+            RefreshUpscalerInspection();
+        }
+    }
+
+    private void SetOptiScalerFolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = "Select your downloaded OptiScaler folder (containing OptiScaler.dll or dxgi.dll)"
+        };
+        if (!string.IsNullOrWhiteSpace(_config.Global.OptiScalerLibraryDirectory) &&
+            System.IO.Directory.Exists(_config.Global.OptiScalerLibraryDirectory))
+        {
+            dlg.InitialDirectory = _config.Global.OptiScalerLibraryDirectory;
+        }
+
+        if (dlg.ShowDialog(this) == true)
+        {
+            _config.Global.OptiScalerLibraryDirectory = dlg.FolderName;
+            _configStore.SaveConfig(_config);
+            LoadLibraryStatusUi();
+            RefreshUpscalerInspection();
+        }
+    }
+
+    private void SetFsr4FolderButton_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new OpenFolderDialog
+        {
+            Title = "Select your extracted FSR 4 Shader Overrides folder (containing exact / lossy / 4.1.2l-exact / 4.1.2l-lossy)"
+        };
+        if (!string.IsNullOrWhiteSpace(_config.Global.Fsr4OverrideLibraryDirectory) &&
+            System.IO.Directory.Exists(_config.Global.Fsr4OverrideLibraryDirectory))
+        {
+            dlg.InitialDirectory = _config.Global.Fsr4OverrideLibraryDirectory;
+        }
+
+        if (dlg.ShowDialog(this) == true)
+        {
+            _config.Global.Fsr4OverrideLibraryDirectory = dlg.FolderName;
+            _configStore.SaveConfig(_config);
+            LoadLibraryStatusUi();
+            RefreshUpscalerInspection();
+        }
+    }
+
+    private void ApplyUpscalerButton_Click(object sender, RoutedEventArgs e)
+    {
+        GameProfile? profile = SelectedProfile;
+        if (profile is null)
+        {
+            return;
+        }
+
+        SaveEditorToSelectedProfile();
+        UpscalerActionResult result = _upscalerManager.ApplyToGame(profile, _config.Global);
+        RefreshUpscalerInspection();
+
+        if (!result.Succeeded)
+        {
+            _logger.Warn("Upscaler", result.Message);
+            MessageBox.Show(this, result.Message, "FSR 4 & Upscaler Boost", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            _logger.Info("Upscaler", result.Message);
+        }
+    }
+
+    private void RestoreUpscalerButton_Click(object sender, RoutedEventArgs e)
+    {
+        GameProfile? profile = SelectedProfile;
+        if (profile is null)
+        {
+            return;
+        }
+
+        UpscalerActionResult result = _upscalerManager.RestoreGame(profile);
+        RefreshUpscalerInspection();
+
+        if (!result.Succeeded)
+        {
+            _logger.Warn("Upscaler", result.Message);
+            MessageBox.Show(this, result.Message, "Restore Original Files", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        else
+        {
+            _logger.Info("Upscaler", result.Message);
+        }
+    }
+
+    private void LoadLibraryStatusUi()
+    {
+        OptiScalerLibraryText.Text = string.IsNullOrWhiteSpace(_config.Global.OptiScalerLibraryDirectory)
+            ? "OptiScaler folder: Not set"
+            : $"OptiScaler folder: {_config.Global.OptiScalerLibraryDirectory}";
+
+        Fsr4LibraryText.Text = string.IsNullOrWhiteSpace(_config.Global.Fsr4OverrideLibraryDirectory)
+            ? "FSR 4 overrides folder: Not set"
+            : $"FSR 4 overrides folder: {_config.Global.Fsr4OverrideLibraryDirectory}";
+    }
+
+    private void RefreshUpscalerInspection()
+    {
+        GameProfile? profile = SelectedProfile;
+        if (profile is null)
+        {
+            UpscalerStatusText.Text = "Select a game with a located folder to inspect upscaler files.";
+            ApplyUpscalerButton.IsEnabled = false;
+            RestoreUpscalerButton.IsEnabled = false;
+            return;
+        }
+
+        GameUpscalerInspection inspection = _upscalerManager.InspectGame(profile);
+        UpscalerStatusText.Text = inspection.Summary;
+        bool hasAntiCheat = inspection.DetectedAntiCheatFiles.Count > 0;
+        ApplyUpscalerButton.IsEnabled = inspection.HasGameDirectory && !hasAntiCheat;
+        RestoreUpscalerButton.IsEnabled = inspection.HasManagedDeployment;
     }
 }

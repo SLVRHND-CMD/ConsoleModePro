@@ -26,7 +26,9 @@ public enum NativeFeatureFlags : uint
     AllowTearing = 1u << 1,
     EnableOverlay = 1u << 2,
     FrameGenX2 = 1u << 3,
-    FrameGenX3 = 1u << 4
+    FrameGenX3 = 1u << 4,
+    OverlayStartHidden = 1u << 5,
+    OverlayGraphMode = 1u << 6
 }
 
 /// <summary>

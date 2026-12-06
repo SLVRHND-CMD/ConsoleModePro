@@ -135,8 +135,8 @@ public sealed class ControlCenterTests
 
         Assert.True(report.IsReady);
         Assert.Equal(0, report.FailureCount);
-        Assert.Equal(PrerequisiteStatus.Pass, Find(report, "Game Path").Status);
-        Assert.Contains("ready to launch", Find(report, "Game Process").Detail);
+        Assert.Equal(PrerequisiteStatus.Pass, Find(report, "Game Location").Status);
+        Assert.Contains("ready to launch", Find(report, "Game Status").Detail);
     }
 
     [Fact]
@@ -149,8 +149,8 @@ public sealed class ControlCenterTests
         PrerequisiteReport report = checker.Run(Profile());
 
         Assert.False(report.IsReady);
-        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Hook Engine DLL").Status);
-        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "GPU Drivers DLL").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Frame Pacer Engine").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "GPU VRR Driver").Status);
     }
 
     [Fact]
@@ -165,8 +165,8 @@ public sealed class ControlCenterTests
 
         PrerequisiteReport report = checker.Run(Profile());
 
-        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Administrator").Status);
-        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Display").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Admin Permissions").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(report, "Monitor Refresh Rate").Status);
         Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Profile").Status);
         Assert.False(report.IsReady);
     }
@@ -177,9 +177,9 @@ public sealed class ControlCenterTests
         var checker = new PrerequisiteChecker(new FakeEngine(), new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
             fileExists: _ => false, isElevated: () => true, driversDllPath: "drivers.dll");
 
-        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile()), "Game Path").Status);
-        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile(path: @"C:\Games\other.exe")), "Game Path").Status);
-        Assert.Equal(PrerequisiteStatus.Warn, Find(checker.Run(Profile(path: "")), "Game Path").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile()), "Game Location").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(checker.Run(Profile(path: @"C:\Games\other.exe")), "Game Location").Status);
+        Assert.Equal(PrerequisiteStatus.Warn, Find(checker.Run(Profile(path: "")), "Game Location").Status);
     }
 
     [Fact]
@@ -191,7 +191,7 @@ public sealed class ControlCenterTests
         PrerequisiteReport report = checker.Run(Profile(exe: "explorer.exe", path: @"C:\Windows\explorer.exe"));
 
         Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Profile").Status);
-        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Path").Status);
+        Assert.Equal(PrerequisiteStatus.Fail, Find(report, "Game Location").Status);
     }
 
     [Fact]
@@ -201,7 +201,7 @@ public sealed class ControlCenterTests
         var checker = new PrerequisiteChecker(engine, new FakeDisplay(), new FakeVrr(), new FakeLauncher { AlreadyRunning = true },
             fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
 
-        Assert.Contains("hook attached", Find(checker.Run(Profile()), "Game Process").Detail);
+        Assert.Contains("connected (", Find(checker.Run(Profile()), "Game Status").Detail);
     }
 
     [Theory]
@@ -213,7 +213,7 @@ public sealed class ControlCenterTests
         var checker = new PrerequisiteChecker(engine, new FakeDisplay(), new FakeVrr(), new FakeLauncher { AlreadyRunning = true },
             fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
 
-        Assert.Contains($"hook attached ({expectedLabel})", Find(checker.Run(Profile()), "Game Process").Detail);
+        Assert.Contains($"connected ({expectedLabel})", Find(checker.Run(Profile()), "Game Status").Detail);
     }
 
     [Fact]

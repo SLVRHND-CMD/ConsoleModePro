@@ -36,6 +36,8 @@ enum FeatureFlags : uint32_t {
     FlagEnableOverlay = 1u << 2,
     FlagFrameGenX2 = 1u << 3,
     FlagFrameGenX3 = 1u << 4,
+    FlagOverlayStartHidden = 1u << 5,
+    FlagOverlayGraphMode = 1u << 6,
 };
 
 #pragma pack(push, 8)

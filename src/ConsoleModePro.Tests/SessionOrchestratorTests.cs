@@ -391,4 +391,46 @@ public sealed class SessionOrchestratorTests
         _ = provider.IsVrrEnabled();
         Assert.False(string.IsNullOrWhiteSpace(provider.ProviderSummary));
     }
+
+    [Fact]
+    public void OverlayFlags_RespectGlobalMasterSwitch_StartingHudMode_AndLiveRefresh()
+    {
+        var display = new FakeDisplayService();
+        var engine = new FakeNativeEngine();
+        var watcher = new FakeProcessWatcher();
+        var store = new InMemoryConfigStore();
+        store.Config.Global.EnableInGameOverlay = false;
+
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
+        var profile = new GameProfile
+        {
+            ExeName = "hud_test.exe",
+            DisplayName = "HUD Test",
+            TargetFpsMode = TargetFpsMode.Balanced40,
+            SyncStrategy = SyncStrategy.FixedIntegerRefresh,
+            EnableOverlay = true,
+            DefaultOverlayHudMode = NativeOverlayHudMode.Graph
+        };
+
+        Assert.True(orchestrator.ActivateProfile(profile, isManual: true));
+        Assert.False(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.EnableOverlay));
+        Assert.False(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.OverlayGraphMode));
+        Assert.False(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.OverlayStartHidden));
+
+        // Flip global switch on live while session is running
+        store.Config.Global.EnableInGameOverlay = true;
+        Assert.True(orchestrator.RefreshActiveGlobalSettings());
+        Assert.Single(engine.UpdateCalls);
+        Assert.True(engine.UpdateCalls[0].Flags.HasFlag(NativeFeatureFlags.EnableOverlay));
+        Assert.True(engine.UpdateCalls[0].Flags.HasFlag(NativeFeatureFlags.OverlayGraphMode));
+        Assert.False(engine.UpdateCalls[0].Flags.HasFlag(NativeFeatureFlags.OverlayStartHidden));
+
+        // Switching profile default HUD bar to Hidden sets OverlayStartHidden
+        profile.DefaultOverlayHudMode = NativeOverlayHudMode.Hidden;
+        Assert.True(orchestrator.UpdateActiveProfileIfMatching(profile));
+        Assert.Equal(2, engine.UpdateCalls.Count);
+        Assert.True(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.EnableOverlay));
+        Assert.True(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.OverlayStartHidden));
+        Assert.False(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.OverlayGraphMode));
+    }
 }

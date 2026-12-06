@@ -56,4 +56,15 @@ public sealed class NativeIpcProtocolTests
         Assert.Equal(3u, (uint)NativeGraphicsApi.Vulkan);
         Assert.Equal(4u, (uint)NativeGraphicsApi.OpenGL);
     }
+
+    [Fact]
+    public void NativeFeatureFlags_MatchCppBitmasks()
+    {
+        Assert.Equal(0u, (uint)NativeFeatureFlags.None);
+        Assert.Equal(1u << 0, (uint)NativeFeatureFlags.ForceFlipModel);
+        Assert.Equal(1u << 1, (uint)NativeFeatureFlags.AllowTearing);
+        Assert.Equal(1u << 2, (uint)NativeFeatureFlags.EnableOverlay);
+        Assert.Equal(1u << 5, (uint)NativeFeatureFlags.OverlayStartHidden);
+        Assert.Equal(1u << 6, (uint)NativeFeatureFlags.OverlayGraphMode);
+    }
 }

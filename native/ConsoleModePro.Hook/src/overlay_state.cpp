@@ -85,16 +85,41 @@ bool OverlayState::UpdateToggleInputs(bool hotkey_down, bool controller_chord_do
     return false;
 }
 
+bool OverlayState::UpdateHudToggleInput(bool hud_toggle_down) {
+    const bool toggle_rising = hud_toggle_down && !prev_hud_toggle_down_;
+    prev_hud_toggle_down_ = hud_toggle_down;
+
+    if (!toggle_rising) {
+        return false;
+    }
+
+    if (menu_open_ || hud_mode_ != ipc::OverlayHudMode::Hidden) {
+        if (hud_mode_ != ipc::OverlayHudMode::Hidden) {
+            last_visible_hud_mode_ = hud_mode_;
+        }
+        menu_open_ = false;
+        hud_mode_ = ipc::OverlayHudMode::Hidden;
+    } else {
+        hud_mode_ = (last_visible_hud_mode_ == ipc::OverlayHudMode::Hidden)
+            ? ipc::OverlayHudMode::Mini
+            : last_visible_hud_mode_;
+    }
+
+    return true;
+}
+
 void OverlayState::SyncFromHostConfig(
     uint32_t host_seq,
     uint32_t fps_num,
     uint32_t fps_den,
     ipc::PacingMode mode,
-    bool overlay_enabled) {
+    bool overlay_enabled,
+    ipc::OverlayHudMode initial_hud_mode) {
     if (host_seq == last_host_seq_) {
         return;
     }
 
+    const bool reenabled = !overlay_enabled_ && overlay_enabled;
     last_host_seq_ = host_seq;
     target_fps_num_ = fps_num;
     target_fps_den_ = (fps_den == 0u) ? 1u : fps_den;
@@ -109,7 +134,18 @@ void OverlayState::SyncFromHostConfig(
 
     if (!overlay_enabled_) {
         menu_open_ = false;
+        return;
     }
+
+    if (!has_synced_host_hud_ || reenabled || initial_hud_mode != last_host_hud_mode_) {
+        hud_mode_ = initial_hud_mode;
+        if (hud_mode_ != ipc::OverlayHudMode::Hidden) {
+            last_visible_hud_mode_ = hud_mode_;
+        }
+    }
+
+    has_synced_host_hud_ = true;
+    last_host_hud_mode_ = initial_hud_mode;
 }
 
 void OverlayState::ApplyPresetFps(uint32_t fps_num, uint32_t fps_den) {
@@ -136,17 +172,24 @@ void OverlayState::SetPacingMode(ipc::PacingMode mode) {
     }
 }
 
+void OverlayState::SetHudMode(ipc::OverlayHudMode hud_mode) {
+    hud_mode_ = hud_mode;
+    if (hud_mode != ipc::OverlayHudMode::Hidden) {
+        last_visible_hud_mode_ = hud_mode;
+    }
+}
+
 void OverlayState::CycleHudMode() {
     switch (hud_mode_) {
         case ipc::OverlayHudMode::Mini:
-            hud_mode_ = ipc::OverlayHudMode::Graph;
+            SetHudMode(ipc::OverlayHudMode::Graph);
             break;
         case ipc::OverlayHudMode::Graph:
-            hud_mode_ = ipc::OverlayHudMode::Hidden;
+            SetHudMode(ipc::OverlayHudMode::Hidden);
             break;
         case ipc::OverlayHudMode::Hidden:
         default:
-            hud_mode_ = ipc::OverlayHudMode::Mini;
+            SetHudMode(ipc::OverlayHudMode::Mini);
             break;
     }
 }

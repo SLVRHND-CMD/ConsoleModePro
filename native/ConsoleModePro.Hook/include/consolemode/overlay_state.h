@@ -20,6 +20,7 @@ public:
     float P99Ms() const;
 
     bool UpdateToggleInputs(bool hotkey_down, bool controller_chord_down);
+    bool UpdateHudToggleInput(bool hud_toggle_down);
     void SetMenuOpen(bool open) { menu_open_ = open; }
 
     void SyncFromHostConfig(
@@ -27,12 +28,13 @@ public:
         uint32_t fps_num,
         uint32_t fps_den,
         ipc::PacingMode mode,
-        bool overlay_enabled);
+        bool overlay_enabled,
+        ipc::OverlayHudMode initial_hud_mode = ipc::OverlayHudMode::Mini);
 
     void ApplyPresetFps(uint32_t fps_num, uint32_t fps_den);
     void AdjustCustomFps(int delta);
     void SetPacingMode(ipc::PacingMode mode);
-    void SetHudMode(ipc::OverlayHudMode hud_mode) { hud_mode_ = hud_mode; }
+    void SetHudMode(ipc::OverlayHudMode hud_mode);
     void CycleHudMode();
 
     bool IsOverlayEnabled() const { return overlay_enabled_; }
@@ -51,8 +53,12 @@ private:
 
     bool prev_hotkey_down_ = false;
     bool prev_chord_down_ = false;
+    bool prev_hud_toggle_down_ = false;
     bool menu_open_ = false;
     bool overlay_enabled_ = false;
+    bool has_synced_host_hud_ = false;
+    ipc::OverlayHudMode last_host_hud_mode_ = ipc::OverlayHudMode::Mini;
+    ipc::OverlayHudMode last_visible_hud_mode_ = ipc::OverlayHudMode::Mini;
 
     uint32_t last_host_seq_ = 0;
     uint32_t target_fps_num_ = 0;

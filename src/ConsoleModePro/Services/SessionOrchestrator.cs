@@ -143,10 +143,8 @@ public sealed class SessionOrchestrator : IDisposable
             int? targetHz = caps.GetBestRefreshRateHz(profile.TargetFpsMode, profile.SyncStrategy);
             RationalFps rationalFps = caps.GetTargetRationalFps(profile.TargetFpsMode, profile.CustomTargetFps, targetHz);
 
-            NativeFeatureFlags flags = NativeFeatureFlags.None;
-            if (profile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
-            if (profile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
-            if (profile.EnableOverlay) flags |= NativeFeatureFlags.EnableOverlay;
+            AppConfig config = _configStore.LoadConfig();
+            NativeFeatureFlags flags = BuildFeatureFlags(profile, config.Global);
 
             bool needsHzChange = targetHz.HasValue && targetHz.Value != caps.CurrentRefreshRateHz;
             bool desiredVrr = (profile.SyncStrategy == SyncStrategy.Vrr);
@@ -376,10 +374,8 @@ public sealed class SessionOrchestrator : IDisposable
                 updatedProfile.CustomTargetFps,
                 targetHz);
 
-            NativeFeatureFlags flags = NativeFeatureFlags.None;
-            if (updatedProfile.ForceFlipModel) flags |= NativeFeatureFlags.ForceFlipModel;
-            if (updatedProfile.AllowTearing) flags |= NativeFeatureFlags.AllowTearing;
-            if (updatedProfile.EnableOverlay) flags |= NativeFeatureFlags.EnableOverlay;
+            GlobalSettings global = _configStore.LoadConfig().Global;
+            NativeFeatureFlags flags = BuildFeatureFlags(updatedProfile, global);
 
             if (!_nativeEngine.UpdateActiveConfig(rationalFps, updatedProfile.PacingMode, flags))
             {
@@ -472,6 +468,58 @@ public sealed class SessionOrchestrator : IDisposable
             SetState(_state, _activeProfile.Clone(), $"Active (Overlay): {_activeProfile.DisplayName} ({fpsLabel} @ {hzText})");
             return true;
         }
+    }
+
+    public bool RefreshActiveGlobalSettings()
+    {
+        lock (_sync)
+        {
+            if (_state == SessionState.Idle || _activeProfile is null)
+            {
+                return false;
+            }
+
+            GlobalSettings global = _configStore.LoadConfig().Global;
+            DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
+            int? targetHz = caps.GetBestRefreshRateHz(_activeProfile.TargetFpsMode, _activeProfile.SyncStrategy);
+            RationalFps rationalFps = caps.GetTargetRationalFps(
+                _activeProfile.TargetFpsMode,
+                _activeProfile.CustomTargetFps,
+                targetHz);
+
+            NativeFeatureFlags flags = BuildFeatureFlags(_activeProfile, global);
+            return _nativeEngine.UpdateActiveConfig(rationalFps, _activeProfile.PacingMode, flags);
+        }
+    }
+
+    public static NativeFeatureFlags BuildFeatureFlags(GameProfile profile, GlobalSettings global)
+    {
+        NativeFeatureFlags flags = NativeFeatureFlags.None;
+        if (profile.ForceFlipModel)
+        {
+            flags |= NativeFeatureFlags.ForceFlipModel;
+        }
+
+        if (profile.AllowTearing)
+        {
+            flags |= NativeFeatureFlags.AllowTearing;
+        }
+
+        if (global.EnableInGameOverlay && profile.EnableOverlay)
+        {
+            flags |= NativeFeatureFlags.EnableOverlay;
+            switch (profile.DefaultOverlayHudMode)
+            {
+                case NativeOverlayHudMode.Hidden:
+                    flags |= NativeFeatureFlags.OverlayStartHidden;
+                    break;
+                case NativeOverlayHudMode.Graph:
+                    flags |= NativeFeatureFlags.OverlayGraphMode;
+                    break;
+            }
+        }
+
+        return flags;
     }
 
     private void OnWatchedProcessStarted(object? sender, string exeName)

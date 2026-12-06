@@ -40,7 +40,11 @@ public sealed class GameProfile
     public bool ForceFlipModel { get; set; } = true;
     public bool AllowTearing { get; set; } = true;
     public bool EnableOverlay { get; set; } = true;
+    public Services.NativeOverlayHudMode DefaultOverlayHudMode { get; set; } = Services.NativeOverlayHudMode.Mini;
     public bool AutoApply { get; set; } = true;
+    public bool EnableOptiScaler { get; set; } = false;
+    public Fsr4OverrideVariant Fsr4OverrideVariant { get; set; } = Fsr4OverrideVariant.None;
+    public string CustomFsr4DllPath { get; set; } = string.Empty;
 
     public GameProfile Clone() => new()
     {
@@ -55,6 +59,10 @@ public sealed class GameProfile
         ForceFlipModel = ForceFlipModel,
         AllowTearing = AllowTearing,
         EnableOverlay = EnableOverlay,
-        AutoApply = AutoApply
+        DefaultOverlayHudMode = DefaultOverlayHudMode,
+        AutoApply = AutoApply,
+        EnableOptiScaler = EnableOptiScaler,
+        Fsr4OverrideVariant = Fsr4OverrideVariant,
+        CustomFsr4DllPath = CustomFsr4DllPath
     };
 }

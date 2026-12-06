@@ -87,7 +87,7 @@
         </StackPanel>
 
         <StackPanel Grid.Row="4" Margin="0,0,0,10">
-            <TextBlock Text="Game Executable (.exe)"
+            <TextBlock Text="Game File (.exe)"
                        FontSize="12"
                        Foreground="{StaticResource TextSecondaryBrush}"
                        Margin="0,0,0,4" />

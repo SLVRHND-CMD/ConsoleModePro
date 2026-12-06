@@ -194,12 +194,20 @@ bool ProcessPresentBoundary(
             g_want_allow_tearing.store((cfg.flags & ipc::FlagAllowTearing) != 0u, std::memory_order_relaxed);
 
             const bool overlay_enabled = (cfg.flags & ipc::FlagEnableOverlay) != 0u;
+            ipc::OverlayHudMode initial_hud = ipc::OverlayHudMode::Mini;
+            if ((cfg.flags & ipc::FlagOverlayStartHidden) != 0u) {
+                initial_hud = ipc::OverlayHudMode::Hidden;
+            } else if ((cfg.flags & ipc::FlagOverlayGraphMode) != 0u) {
+                initial_hud = ipc::OverlayHudMode::Graph;
+            }
+
             g_overlay_state.SyncFromHostConfig(
                 cfg.config_sequence,
                 cfg.target_fps_num,
                 cfg.target_fps_den,
                 cfg.pacing_mode,
-                overlay_enabled);
+                overlay_enabled,
+                initial_hud);
             if (overlay_enabled) {
                 g_active_flags.fetch_or(ipc::FlagEnableOverlay, std::memory_order_relaxed);
             } else {
