@@ -38,7 +38,7 @@
                                FontSize="20"
                                FontWeight="Bold"
                                Foreground="{StaticResource TextPrimaryBrush}" />
-                    <TextBlock Text="Native DX11 / DX12 Frame Pacer"
+                    <TextBlock Text="Native DX11 / DX12 / Vulkan / OpenGL Pacer"
                                FontSize="12"
                                Foreground="{StaticResource TextSecondaryBrush}" />
                 </StackPanel>
@@ -280,7 +280,7 @@
                                        FontSize="14"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource TextPrimaryBrush}" />
-                            <TextBlock Text="Native sub-millisecond DX11/DX12 pacing — zero RTSS required."
+                            <TextBlock Text="Native sub-millisecond DX11 / DX12 / Vulkan / OpenGL pacing — zero RTSS required."
                                        FontSize="12"
                                        Foreground="{StaticResource TextSecondaryBrush}"
                                        Margin="0,2,0,12" />

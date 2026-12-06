@@ -1,0 +1,54 @@
+#pragma once
+
+#include "ipc_client.h"
+#include "consolemode/frame_pacer.h"
+#include "consolemode/ipc_protocol.h"
+#include "consolemode/overlay_state.h"
+
+#include <cstdint>
+
+namespace consolemode::hook_runtime {
+
+using OverlayRenderCallback = void (*)(
+    const PacerTelemetry& telemetry,
+    uint32_t active_flags,
+    OverlayState& state,
+    bool& out_config_changed,
+    void* user_data);
+
+struct ScopedPresentScope {
+    ScopedPresentScope();
+    ~ScopedPresentScope();
+
+    ScopedPresentScope(const ScopedPresentScope&) = delete;
+    ScopedPresentScope& operator=(const ScopedPresentScope&) = delete;
+
+    int DepthBefore() const { return depth_before_; }
+
+private:
+    int depth_before_;
+};
+
+bool Initialize();
+void DisableAllHooks();
+void Shutdown();
+
+bool CreateAndEnableHook(void* target, void* detour, void** original);
+
+HookConfigSnapshot ReadConfigSnapshot();
+void ResetPacer();
+
+void AddActiveFlags(uint32_t mask);
+void ClearActiveFlags(uint32_t mask);
+uint32_t ActiveFlags();
+
+ipc::PacingMode CurrentPacingMode();
+bool WantAllowTearing();
+
+bool ProcessPresentBoundary(
+    ipc::GraphicsApi api,
+    int depth_before,
+    OverlayRenderCallback overlay_cb,
+    void* overlay_user_data);
+
+} // namespace consolemode::hook_runtime

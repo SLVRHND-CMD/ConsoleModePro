@@ -427,7 +427,7 @@ public partial class MainWindow : Window
 
         EngineStatusDetail.Text = status.IsReceivingTelemetry
             ? $"Hook attached (PID {status.HookedPid}) • API: {status.DetectedApi}{featureLabel}"
-            : "Hook DLL ready (DX11 / DX12) • Shared-Memory IPC online";
+            : "Hook DLL ready (DX11 / DX12 / Vulkan / OpenGL) • Shared-Memory IPC online";
 
         EngineTelemetryText.Text = status.IsReceivingTelemetry
             ? $"Live: {status.LiveFps:0.0} FPS ({status.LastFrameTimeMs:0.00} ms)"

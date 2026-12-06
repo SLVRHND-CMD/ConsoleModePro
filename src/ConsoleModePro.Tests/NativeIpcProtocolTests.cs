@@ -46,4 +46,14 @@ public sealed class NativeIpcProtocolTests
     {
         Assert.False(NativeEngineService.CheckProtectedExecutable(exe));
     }
+
+    [Fact]
+    public void NativeGraphicsApi_MatchesCppValues()
+    {
+        Assert.Equal(0u, (uint)NativeGraphicsApi.Unknown);
+        Assert.Equal(1u, (uint)NativeGraphicsApi.DirectX11);
+        Assert.Equal(2u, (uint)NativeGraphicsApi.DirectX12);
+        Assert.Equal(3u, (uint)NativeGraphicsApi.Vulkan);
+        Assert.Equal(4u, (uint)NativeGraphicsApi.OpenGL);
+    }
 }

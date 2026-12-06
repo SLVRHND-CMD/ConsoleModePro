@@ -1,15 +1,12 @@
 #include "dxgi_hook.h"
-#include "ipc_client.h"
+#include "hook_runtime.h"
 #include "overlay_renderer.h"
-#include "consolemode/frame_pacer.h"
-#include "consolemode/overlay_state.h"
 #include "consolemode/swapchain_policy.h"
 
 #include <windows.h>
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_5.h>
-#include <MinHook.h>
 
 #include <atomic>
 #include <mutex>
@@ -48,21 +45,12 @@ CreateSwapChainFn g_orig_create_swapchain = nullptr;
 CreateSwapChainForHwndFn g_orig_create_swapchain_for_hwnd = nullptr;
 ExecuteCommandListsFn g_orig_execute_command_lists = nullptr;
 
-std::mutex g_pacer_mutex;
-FramePacer g_pacer;
-OverlayState g_overlay_state;
-IpcClient g_ipc;
-uint32_t g_last_config_seq = 0;
-
 std::mutex g_track_mutex;
 std::unordered_map<IDXGISwapChain*, SwapChainTrackInfo> g_tracked_swapchains;
 
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_in_internal_create{false};
 std::atomic<uint32_t> g_detected_api{static_cast<uint32_t>(ipc::GraphicsApi::Unknown)};
-std::atomic<uint32_t> g_active_flags{0};
-std::atomic<uint32_t> g_current_pacing_mode{static_cast<uint32_t>(ipc::PacingMode::HybridWait)};
-std::atomic<bool> g_want_allow_tearing{false};
 
 bool IsFlipCompatibleFormat(DXGI_FORMAT fmt, bool& out_is_srgb) {
     out_is_srgb = false;
@@ -170,7 +158,7 @@ void TrackSwapChain(IDXGISwapChain* swap_chain, const policy::SwapChainUpgradeDe
         active_mask |= ipc::FlagAllowTearing;
     }
     if (active_mask != 0u) {
-        g_active_flags.fetch_or(active_mask, std::memory_order_relaxed);
+        hook_runtime::AddActiveFlags(active_mask);
     }
 
     std::lock_guard<std::mutex> lock(g_track_mutex);
@@ -203,7 +191,26 @@ ipc::GraphicsApi DetectSwapChainApi(IDXGISwapChain* swap_chain) {
     return ipc::GraphicsApi::Unknown;
 }
 
-void OnPresentBoundary(IDXGISwapChain* swap_chain) {
+struct DxgiOverlayContext {
+    IDXGISwapChain* swap_chain = nullptr;
+    ipc::GraphicsApi api = ipc::GraphicsApi::Unknown;
+};
+
+void DxgiOverlayCallback(
+    const PacerTelemetry& telemetry,
+    uint32_t active_flags,
+    OverlayState& state,
+    bool& out_config_changed,
+    void* user_data) {
+    const auto* ctx = static_cast<const DxgiOverlayContext*>(user_data);
+    if (ctx == nullptr) {
+        out_config_changed = false;
+        return;
+    }
+    overlay::RenderFrame(ctx->swap_chain, ctx->api, telemetry, active_flags, state, out_config_changed);
+}
+
+void OnPresentBoundary(IDXGISwapChain* swap_chain, int depth_before) {
     ipc::GraphicsApi api = static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed));
     if (api == ipc::GraphicsApi::Unknown) {
         api = DetectSwapChainApi(swap_chain);
@@ -212,77 +219,11 @@ void OnPresentBoundary(IDXGISwapChain* swap_chain) {
         }
     }
 
-    std::lock_guard<std::mutex> lock(g_pacer_mutex);
-
-    const HookConfigSnapshot cfg = g_ipc.ReadConfig();
-    if (cfg.config_sequence != g_last_config_seq) {
-        g_last_config_seq = cfg.config_sequence;
-        if (cfg.applies_to_this_process) {
-            g_pacer.Configure(cfg.target_fps_num, cfg.target_fps_den, cfg.pacing_mode);
-            g_current_pacing_mode.store(static_cast<uint32_t>(cfg.pacing_mode), std::memory_order_relaxed);
-            g_want_allow_tearing.store((cfg.flags & ipc::FlagAllowTearing) != 0u, std::memory_order_relaxed);
-
-            const bool overlay_enabled = (cfg.flags & ipc::FlagEnableOverlay) != 0u;
-            g_overlay_state.SyncFromHostConfig(
-                cfg.config_sequence,
-                cfg.target_fps_num,
-                cfg.target_fps_den,
-                cfg.pacing_mode,
-                overlay_enabled);
-            if (overlay_enabled) {
-                g_active_flags.fetch_or(ipc::FlagEnableOverlay, std::memory_order_relaxed);
-            } else {
-                g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
-            }
-        } else {
-            g_pacer.Configure(0, 1, ipc::PacingMode::HybridWait);
-            g_current_pacing_mode.store(static_cast<uint32_t>(ipc::PacingMode::HybridWait), std::memory_order_relaxed);
-            g_want_allow_tearing.store(false, std::memory_order_relaxed);
-            g_overlay_state.SyncFromHostConfig(cfg.config_sequence, 0, 1, ipc::PacingMode::HybridWait, false);
-            g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
-        }
-    }
-
-    g_pacer.Pace();
-
-    const PacerTelemetry telemetry = g_pacer.Telemetry();
-    if (telemetry.last_frametime_us > 0) {
-        g_overlay_state.PushFrameTimeMs(static_cast<float>(telemetry.last_frametime_us) / 1000.0f);
-    }
-
-    const uint32_t flags_snapshot = g_active_flags.load(std::memory_order_relaxed);
-    if (g_overlay_state.IsOverlayEnabled()) {
-        bool config_changed = false;
-        overlay::RenderFrame(swap_chain, api, telemetry, flags_snapshot, g_overlay_state, config_changed);
-        if (config_changed) {
-            g_pacer.Configure(
-                g_overlay_state.TargetFpsNum(),
-                g_overlay_state.TargetFpsDen(),
-                g_overlay_state.PacingMode());
-            g_current_pacing_mode.store(
-                static_cast<uint32_t>(g_overlay_state.PacingMode()),
-                std::memory_order_relaxed);
-            g_ipc.WriteOverlayOverride(
-                g_overlay_state.OverlayCommandSeq(),
-                g_overlay_state.TargetFpsNum(),
-                g_overlay_state.TargetFpsDen(),
-                g_overlay_state.PacingMode(),
-                g_overlay_state.HudMode(),
-                g_overlay_state.IsMenuOpen());
-        }
-    }
-
-    if (telemetry.frame_count == 1 || (telemetry.frame_count % 8) == 0) {
-        g_ipc.WriteTelemetry(
-            api,
-            telemetry.frame_count,
-            telemetry.last_frametime_us,
-            telemetry.avg_fps_x100,
-            flags_snapshot);
-    }
+    DxgiOverlayContext cb_ctx{swap_chain, api};
+    hook_runtime::ProcessPresentBoundary(api, depth_before, &DxgiOverlayCallback, &cb_ctx);
 }
 
-void PreparePresentWaitAndFlags(IDXGISwapChain* self, UINT sync_interval, UINT& in_out_flags) {
+void PreparePresentWaitAndFlags(IDXGISwapChain* self, UINT sync_interval, UINT& in_out_flags, int depth_before) {
     HANDLE owned_waitable = nullptr;
     bool has_allow_tearing = false;
     {
@@ -296,17 +237,18 @@ void PreparePresentWaitAndFlags(IDXGISwapChain* self, UINT sync_interval, UINT& 
         }
     }
 
-    if (owned_waitable != nullptr &&
-        g_current_pacing_mode.load(std::memory_order_relaxed) == static_cast<uint32_t>(ipc::PacingMode::WaitableSwapChain)) {
+    if (depth_before == 0 &&
+        owned_waitable != nullptr &&
+        hook_runtime::CurrentPacingMode() == ipc::PacingMode::WaitableSwapChain) {
         WaitForSingleObjectEx(owned_waitable, 50, FALSE);
     }
 
-    OnPresentBoundary(self);
+    OnPresentBoundary(self, depth_before);
 
     if (has_allow_tearing &&
         self != nullptr &&
         sync_interval == 0u &&
-        g_want_allow_tearing.load(std::memory_order_relaxed) &&
+        hook_runtime::WantAllowTearing() &&
         (in_out_flags & (policy::kDxgiPresentTest | policy::kDxgiPresentAllowTearing)) == 0u) {
         BOOL is_fullscreen = FALSE;
         self->GetFullscreenState(&is_fullscreen, nullptr);
@@ -356,7 +298,8 @@ void STDMETHODCALLTYPE HookedExecuteCommandLists(
 }
 
 HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* self, UINT sync_interval, UINT flags) {
-    PreparePresentWaitAndFlags(self, sync_interval, flags);
+    hook_runtime::ScopedPresentScope scope;
+    PreparePresentWaitAndFlags(self, sync_interval, flags, scope.DepthBefore());
     return g_orig_present(self, sync_interval, flags);
 }
 
@@ -365,7 +308,8 @@ HRESULT STDMETHODCALLTYPE HookedPresent1(
     UINT sync_interval,
     UINT present_flags,
     const DXGI_PRESENT_PARAMETERS* present_parameters) {
-    PreparePresentWaitAndFlags(self, sync_interval, present_flags);
+    hook_runtime::ScopedPresentScope scope;
+    PreparePresentWaitAndFlags(self, sync_interval, present_flags, scope.DepthBefore());
     return g_orig_present1(self, sync_interval, present_flags, present_parameters);
 }
 
@@ -376,10 +320,7 @@ HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
     UINT height,
     DXGI_FORMAT new_format,
     UINT swap_chain_flags) {
-    {
-        std::lock_guard<std::mutex> lock(g_pacer_mutex);
-        g_pacer.Reset();
-    }
+    hook_runtime::ResetPacer();
 
     overlay::OnBeforeResizeBuffers(self);
 
@@ -413,7 +354,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
 
     ScopedCreateGuard guard;
 
-    const HookConfigSnapshot cfg = g_ipc.ReadConfig();
+    const HookConfigSnapshot cfg = hook_runtime::ReadConfigSnapshot();
     if (!cfg.applies_to_this_process || !IsDirectX11Device(pDevice)) {
         return g_orig_create_swapchain(self, pDevice, pDesc, ppSwapChain);
     }
@@ -479,7 +420,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
 
     ScopedCreateGuard guard;
 
-    const HookConfigSnapshot cfg = g_ipc.ReadConfig();
+    const HookConfigSnapshot cfg = hook_runtime::ReadConfigSnapshot();
     if (!cfg.applies_to_this_process || !IsDirectX11Device(pDevice)) {
         return g_orig_create_swapchain_for_hwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
     }
@@ -720,50 +661,58 @@ bool Initialize() {
         return true;
     }
 
-    g_ipc.Connect();
-
-    if (MH_Initialize() != MH_OK) {
+    if (!hook_runtime::Initialize()) {
         g_initialized.store(false);
         return false;
     }
 
     DxgiVtableAddresses addrs{};
     if (!ResolveDxgiVtable(addrs)) {
-        MH_Uninitialize();
         g_initialized.store(false);
         return false;
     }
 
-    if (MH_CreateHook(addrs.present, reinterpret_cast<void*>(&HookedPresent), reinterpret_cast<void**>(&g_orig_present)) != MH_OK) {
-        MH_Uninitialize();
+    if (!hook_runtime::CreateAndEnableHook(
+            addrs.present,
+            reinterpret_cast<void*>(&HookedPresent),
+            reinterpret_cast<void**>(&g_orig_present))) {
         g_initialized.store(false);
         return false;
     }
 
     if (addrs.resize_buffers != nullptr) {
-        MH_CreateHook(addrs.resize_buffers, reinterpret_cast<void*>(&HookedResizeBuffers), reinterpret_cast<void**>(&g_orig_resize_buffers));
+        hook_runtime::CreateAndEnableHook(
+            addrs.resize_buffers,
+            reinterpret_cast<void*>(&HookedResizeBuffers),
+            reinterpret_cast<void**>(&g_orig_resize_buffers));
     }
 
     if (addrs.present1 != nullptr) {
-        MH_CreateHook(addrs.present1, reinterpret_cast<void*>(&HookedPresent1), reinterpret_cast<void**>(&g_orig_present1));
+        hook_runtime::CreateAndEnableHook(
+            addrs.present1,
+            reinterpret_cast<void*>(&HookedPresent1),
+            reinterpret_cast<void**>(&g_orig_present1));
     }
 
     if (addrs.create_swapchain != nullptr) {
-        MH_CreateHook(addrs.create_swapchain, reinterpret_cast<void*>(&HookedCreateSwapChain), reinterpret_cast<void**>(&g_orig_create_swapchain));
+        hook_runtime::CreateAndEnableHook(
+            addrs.create_swapchain,
+            reinterpret_cast<void*>(&HookedCreateSwapChain),
+            reinterpret_cast<void**>(&g_orig_create_swapchain));
     }
 
     if (addrs.create_swapchain_for_hwnd != nullptr) {
-        MH_CreateHook(addrs.create_swapchain_for_hwnd, reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd), reinterpret_cast<void**>(&g_orig_create_swapchain_for_hwnd));
+        hook_runtime::CreateAndEnableHook(
+            addrs.create_swapchain_for_hwnd,
+            reinterpret_cast<void*>(&HookedCreateSwapChainForHwnd),
+            reinterpret_cast<void**>(&g_orig_create_swapchain_for_hwnd));
     }
 
     if (addrs.d3d12_execute_command_lists != nullptr) {
-        MH_CreateHook(addrs.d3d12_execute_command_lists, reinterpret_cast<void*>(&HookedExecuteCommandLists), reinterpret_cast<void**>(&g_orig_execute_command_lists));
-    }
-
-    if (MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
-        MH_Uninitialize();
-        g_initialized.store(false);
-        return false;
+        hook_runtime::CreateAndEnableHook(
+            addrs.d3d12_execute_command_lists,
+            reinterpret_cast<void*>(&HookedExecuteCommandLists),
+            reinterpret_cast<void**>(&g_orig_execute_command_lists));
     }
 
     return true;
@@ -774,21 +723,13 @@ void Shutdown() {
         return;
     }
 
-    MH_DisableHook(MH_ALL_HOOKS);
-    overlay::Shutdown();
-    MH_Uninitialize();
-
-    {
-        std::lock_guard<std::mutex> lock(g_track_mutex);
-        for (auto& [swap_chain, info] : g_tracked_swapchains) {
-            if (info.waitable_handle != nullptr) {
-                CloseHandle(info.waitable_handle);
-            }
+    std::lock_guard<std::mutex> lock(g_track_mutex);
+    for (auto& [swap_chain, info] : g_tracked_swapchains) {
+        if (info.waitable_handle != nullptr) {
+            CloseHandle(info.waitable_handle);
         }
-        g_tracked_swapchains.clear();
     }
-
-    g_ipc.Disconnect();
+    g_tracked_swapchains.clear();
 }
 
 } // namespace consolemode::dxgi_hook

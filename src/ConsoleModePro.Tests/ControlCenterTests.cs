@@ -35,10 +35,11 @@ public sealed class ControlCenterTests
         public bool HookPresent { get; set; } = true;
         public bool Ipc { get; set; } = true;
         public bool Telemetry { get; set; }
+        public NativeGraphicsApi Api { get; set; } = NativeGraphicsApi.DirectX11;
         public List<string> AttachCalls { get; } = [];
         public bool IsProtectedExecutable(string? exeName) => NativeEngineService.CheckProtectedExecutable(exeName);
         public NativeEngineStatus GetStatus() =>
-            new(HookPresent, "hook.dll", Ipc, Telemetry ? 4321u : 0u, NativeGraphicsApi.DirectX11, 40, 25, Telemetry);
+            new(HookPresent, "hook.dll", Ipc, Telemetry ? 4321u : 0u, Api, 40, 25, Telemetry);
         public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
         {
             AttachCalls.Add(exeName);
@@ -201,6 +202,18 @@ public sealed class ControlCenterTests
             fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
 
         Assert.Contains("hook attached", Find(checker.Run(Profile()), "Game Process").Detail);
+    }
+
+    [Theory]
+    [InlineData(NativeGraphicsApi.Vulkan, "Vulkan")]
+    [InlineData(NativeGraphicsApi.OpenGL, "OpenGL")]
+    public void Preflight_RunningAndAttached_ReportsVulkanAndOpenGL(NativeGraphicsApi api, string expectedLabel)
+    {
+        var engine = new FakeEngine { Telemetry = true, Api = api };
+        var checker = new PrerequisiteChecker(engine, new FakeDisplay(), new FakeVrr(), new FakeLauncher { AlreadyRunning = true },
+            fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
+
+        Assert.Contains($"hook attached ({expectedLabel})", Find(checker.Run(Profile()), "Game Process").Detail);
     }
 
     [Fact]

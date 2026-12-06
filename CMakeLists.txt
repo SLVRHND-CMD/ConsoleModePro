@@ -5,11 +5,12 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Platform-independent frame pacing, swapchain policy, overlay state, VRR controller & IPC protocol library
+# Platform-independent frame pacing, swapchain policy, overlay state, arbiter, VRR controller & IPC protocol library
 add_library(consolemode_pacer STATIC
     native/ConsoleModePro.Hook/src/frame_pacer.cpp
     native/ConsoleModePro.Hook/src/swapchain_policy.cpp
     native/ConsoleModePro.Hook/src/overlay_state.cpp
+    native/ConsoleModePro.Hook/src/present_arbiter.cpp
     native/ConsoleModePro.Drivers/src/vrr_controller.cpp
 )
 target_include_directories(consolemode_pacer PUBLIC
@@ -32,6 +33,12 @@ if(WIN32)
         GIT_TAG v1.91.9b
     )
     FetchContent_Declare(
+        vulkan_headers
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG v1.3.296
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_Declare(
         nvapi
         GIT_REPOSITORY https://github.com/NVIDIA/nvapi.git
         GIT_TAG 51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e
@@ -42,7 +49,7 @@ if(WIN32)
         GIT_TAG v2.0
         GIT_SHALLOW TRUE
     )
-    FetchContent_MakeAvailable(minhook imgui nvapi adlx)
+    FetchContent_MakeAvailable(minhook imgui vulkan_headers nvapi adlx)
 
     add_library(imgui_static STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp
@@ -52,10 +59,20 @@ if(WIN32)
         ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
     )
     target_include_directories(imgui_static PUBLIC
         ${imgui_SOURCE_DIR}
         ${imgui_SOURCE_DIR}/backends
+        ${vulkan_headers_SOURCE_DIR}/include
+    )
+    target_compile_definitions(imgui_static PUBLIC
+        IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+        VK_NO_PROTOTYPES
+        VK_USE_PLATFORM_WIN32_KHR
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
     )
     target_link_libraries(imgui_static PRIVATE d3d11 d3d12 dxgi dwmapi d3dcompiler)
 
@@ -74,7 +91,10 @@ if(WIN32)
     add_library(ConsoleModeProHook SHARED
         native/ConsoleModePro.Hook/src/dllmain.cpp
         native/ConsoleModePro.Hook/src/ipc_client.cpp
+        native/ConsoleModePro.Hook/src/hook_runtime.cpp
         native/ConsoleModePro.Hook/src/dxgi_hook.cpp
+        native/ConsoleModePro.Hook/src/opengl_hook.cpp
+        native/ConsoleModePro.Hook/src/vulkan_hook.cpp
         native/ConsoleModePro.Hook/src/overlay_renderer.cpp
     )
     set_target_properties(ConsoleModeProHook PROPERTIES

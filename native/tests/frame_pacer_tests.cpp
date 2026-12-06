@@ -1,6 +1,7 @@
 #include "consolemode/frame_pacer.h"
 #include "consolemode/ipc_protocol.h"
 #include "consolemode/overlay_state.h"
+#include "consolemode/present_arbiter.h"
 #include "consolemode/swapchain_policy.h"
 #include "consolemode/vrr_controller.h"
 
@@ -326,6 +327,40 @@ void TestVrrController() {
     }
 }
 
+void TestPresentArbiter() {
+    using consolemode::arbiter::PresentArbiter;
+    using consolemode::ipc::GraphicsApi;
+
+    PresentArbiter arbiter(2000);
+
+    // 1. Pure DX11 / DX12 allowed when depth == 0
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 1000, 0), "Pure DX11 allowed at depth 0");
+    Expect(arbiter.ActiveApi() == GraphicsApi::DirectX11, "ActiveApi records DX11");
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::DirectX12, 1050, 0), "Pure DX12 allowed at depth 0");
+    Expect(arbiter.ActiveApi() == GraphicsApi::DirectX12, "ActiveApi records DX12");
+
+    // 2. Nested present depth > 0 always suppressed across all APIs
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 1100, 1), "Nested DX11 depth 1 suppressed");
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::Vulkan, 1100, 1), "Nested Vulkan depth 1 suppressed");
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::OpenGL, 1100, 2), "Nested OpenGL depth 2 suppressed");
+
+    // 3. Vulkan suppresses DXGI interop within 2000ms window and allows at >= 2000ms
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::Vulkan, 5000, 0), "Vulkan allowed");
+    Expect(arbiter.ActiveApi() == GraphicsApi::Vulkan, "ActiveApi records Vulkan");
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 5500, 0), "DXGI suppressed inside Vulkan 2000ms window");
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::DirectX12, 6999, 0), "DXGI still suppressed at 1999ms");
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::DirectX12, 7000, 0), "DXGI allowed once 2000ms window elapses");
+    Expect(arbiter.ActiveApi() == GraphicsApi::DirectX12, "ActiveApi transitions back to DX12");
+
+    // 4. OpenGL suppresses DXGI interop within 2000ms window and Reset clears active suppression
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::OpenGL, 10000, 0), "OpenGL allowed");
+    Expect(arbiter.ActiveApi() == GraphicsApi::OpenGL, "ActiveApi records OpenGL");
+    Expect(!arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 10500, 0), "DXGI suppressed inside OpenGL 2000ms window");
+    arbiter.Reset();
+    Expect(arbiter.ActiveApi() == GraphicsApi::Unknown, "Reset clears ActiveApi");
+    Expect(arbiter.ShouldProcessPresent(GraphicsApi::DirectX11, 10500, 0), "DX11 allowed immediately after Reset");
+}
+
 } // namespace
 
 int main() {
@@ -335,6 +370,7 @@ int main() {
     TestSwapChainPolicy();
     TestOverlayState();
     TestVrrController();
+    TestPresentArbiter();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";

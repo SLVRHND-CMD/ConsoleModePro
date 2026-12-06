@@ -8,6 +8,8 @@
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_dx12.h>
+#include <imgui_impl_opengl3.h>
+#include <imgui_impl_vulkan.h>
 #include <imgui_impl_win32.h>
 
 #include <algorithm>
@@ -31,7 +33,9 @@ namespace {
 enum class BackendKind {
     None,
     Dx11,
-    Dx12
+    Dx12,
+    OpenGL,
+    Vulkan
 };
 
 // Minimal dynamic XInput structs so we never statically link xinput.lib.
@@ -143,6 +147,78 @@ HANDLE g_dx12_fence_event = nullptr;
 UINT64 g_dx12_fence_last_value = 0;
 SrvHeapAllocator g_srv_allocator{};
 std::vector<Dx12FrameContext> g_dx12_frames;
+
+// OpenGL3 backend state (loaded dynamically from already-loaded opengl32.dll)
+using WglGetCurrentContextFn = HGLRC(WINAPI*)();
+using WglGetProcAddressFn = PROC(WINAPI*)(LPCSTR);
+using GlGetIntegervFn = void(WINAPI*)(unsigned int pname, int* params);
+using GlBindFramebufferFn = void(WINAPI*)(unsigned int target, unsigned int framebuffer);
+
+constexpr unsigned int kGlDrawFramebufferBinding = 0x8CA6u;
+constexpr unsigned int kGlFramebuffer = 0x8D40u;
+
+HGLRC g_gl_context = nullptr;
+HWND g_gl_hwnd = nullptr;
+HGLRC g_gl_failed_context = nullptr;
+
+// Vulkan backend state (dynamic function pointers; zero static vulkan-1 linkage)
+struct VulkanDispatch {
+    PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
+    PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
+    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
+    PFN_vkCreateRenderPass CreateRenderPass = nullptr;
+    PFN_vkDestroyRenderPass DestroyRenderPass = nullptr;
+    PFN_vkCreateImageView CreateImageView = nullptr;
+    PFN_vkDestroyImageView DestroyImageView = nullptr;
+    PFN_vkCreateFramebuffer CreateFramebuffer = nullptr;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer = nullptr;
+    PFN_vkCreateCommandPool CreateCommandPool = nullptr;
+    PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
+    PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
+    PFN_vkResetCommandBuffer ResetCommandBuffer = nullptr;
+    PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
+    PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass = nullptr;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass = nullptr;
+    PFN_vkCreateFence CreateFence = nullptr;
+    PFN_vkDestroyFence DestroyFence = nullptr;
+    PFN_vkWaitForFences WaitForFences = nullptr;
+    PFN_vkResetFences ResetFences = nullptr;
+    PFN_vkCreateSemaphore CreateVkSemaphore = nullptr;
+    PFN_vkDestroySemaphore DestroySemaphore = nullptr;
+    PFN_vkQueueSubmit QueueSubmit = nullptr;
+};
+
+struct VulkanFrameSlot {
+    VkImageView image_view = VK_NULL_HANDLE;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+};
+
+struct VkImGuiLoaderContext {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    PFN_vkGetInstanceProcAddr get_instance_proc_addr = nullptr;
+    PFN_vkGetDeviceProcAddr get_device_proc_addr = nullptr;
+};
+
+VulkanDispatch g_vk_dispatch{};
+VkInstance g_vk_instance = VK_NULL_HANDLE;
+VkPhysicalDevice g_vk_physical_device = VK_NULL_HANDLE;
+VkDevice g_vk_device = VK_NULL_HANDLE;
+VkQueue g_vk_queue = VK_NULL_HANDLE;
+uint32_t g_vk_queue_family = 0;
+uint32_t g_vk_api_version = VK_API_VERSION_1_0;
+VkSwapchainKHR g_vk_swapchain = VK_NULL_HANDLE;
+VkSwapchainKHR g_vk_failed_swapchain = VK_NULL_HANDLE;
+HWND g_vk_hwnd = nullptr;
+VkFormat g_vk_format = VK_FORMAT_UNDEFINED;
+VkExtent2D g_vk_extent{};
+VkRenderPass g_vk_render_pass = VK_NULL_HANDLE;
+std::vector<VulkanFrameSlot> g_vk_frames;
 
 void EnsureXInputLoaded() {
     if (g_xinput_loaded) {
@@ -324,7 +400,129 @@ void ReleaseDx12Backbuffers() {
     }
 }
 
+HGLRC DynamicWglGetCurrentContext() {
+    HMODULE gl_mod = GetModuleHandleW(L"opengl32.dll");
+    if (gl_mod == nullptr) {
+        return nullptr;
+    }
+    auto fn = reinterpret_cast<WglGetCurrentContextFn>(GetProcAddress(gl_mod, "wglGetCurrentContext"));
+    return fn != nullptr ? fn() : nullptr;
+}
+
+void* DynamicGlGetProc(const char* name) {
+    HMODULE gl_mod = GetModuleHandleW(L"opengl32.dll");
+    if (gl_mod == nullptr || name == nullptr) {
+        return nullptr;
+    }
+    auto wgl_gpa = reinterpret_cast<WglGetProcAddressFn>(GetProcAddress(gl_mod, "wglGetProcAddress"));
+    if (wgl_gpa != nullptr) {
+        void* p = reinterpret_cast<void*>(wgl_gpa(name));
+        if (p != nullptr &&
+            p != reinterpret_cast<void*>(static_cast<intptr_t>(1)) &&
+            p != reinterpret_cast<void*>(static_cast<intptr_t>(2)) &&
+            p != reinterpret_cast<void*>(static_cast<intptr_t>(3)) &&
+            p != reinterpret_cast<void*>(static_cast<intptr_t>(-1))) {
+            return p;
+        }
+    }
+    return reinterpret_cast<void*>(GetProcAddress(gl_mod, name));
+}
+
+PFN_vkVoidFunction VkImGuiLoader(const char* function_name, void* user_data) {
+    const auto* lctx = static_cast<const VkImGuiLoaderContext*>(user_data);
+    if (lctx == nullptr || function_name == nullptr) {
+        return nullptr;
+    }
+
+    if (lctx->get_device_proc_addr != nullptr && lctx->device != VK_NULL_HANDLE) {
+        if (PFN_vkVoidFunction fn = lctx->get_device_proc_addr(lctx->device, function_name)) {
+            return fn;
+        }
+    }
+    if (lctx->get_instance_proc_addr != nullptr && lctx->instance != VK_NULL_HANDLE) {
+        if (PFN_vkVoidFunction fn = lctx->get_instance_proc_addr(lctx->instance, function_name)) {
+            return fn;
+        }
+    }
+    if (lctx->get_instance_proc_addr != nullptr) {
+        return lctx->get_instance_proc_addr(VK_NULL_HANDLE, function_name);
+    }
+    return nullptr;
+}
+
+bool LoadVulkanDispatch(const VulkanOverlayFrameContext& ctx, VulkanDispatch& out) {
+    out = {};
+    if (ctx.device == VK_NULL_HANDLE ||
+        ctx.get_instance_proc_addr == nullptr ||
+        ctx.get_device_proc_addr == nullptr) {
+        return false;
+    }
+
+    out.GetInstanceProcAddr = ctx.get_instance_proc_addr;
+    out.GetDeviceProcAddr = ctx.get_device_proc_addr;
+
+    auto load = [&ctx](const char* name) -> PFN_vkVoidFunction {
+        PFN_vkVoidFunction fn = ctx.get_device_proc_addr(ctx.device, name);
+        if (fn == nullptr && ctx.instance != VK_NULL_HANDLE) {
+            fn = ctx.get_instance_proc_addr(ctx.instance, name);
+        }
+        return fn;
+    };
+
+    out.DeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(load("vkDeviceWaitIdle"));
+    out.CreateRenderPass = reinterpret_cast<PFN_vkCreateRenderPass>(load("vkCreateRenderPass"));
+    out.DestroyRenderPass = reinterpret_cast<PFN_vkDestroyRenderPass>(load("vkDestroyRenderPass"));
+    out.CreateImageView = reinterpret_cast<PFN_vkCreateImageView>(load("vkCreateImageView"));
+    out.DestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(load("vkDestroyImageView"));
+    out.CreateFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(load("vkCreateFramebuffer"));
+    out.DestroyFramebuffer = reinterpret_cast<PFN_vkDestroyFramebuffer>(load("vkDestroyFramebuffer"));
+    out.CreateCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(load("vkCreateCommandPool"));
+    out.DestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(load("vkDestroyCommandPool"));
+    out.AllocateCommandBuffers = reinterpret_cast<PFN_vkAllocateCommandBuffers>(load("vkAllocateCommandBuffers"));
+    out.ResetCommandBuffer = reinterpret_cast<PFN_vkResetCommandBuffer>(load("vkResetCommandBuffer"));
+    out.BeginCommandBuffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(load("vkBeginCommandBuffer"));
+    out.EndCommandBuffer = reinterpret_cast<PFN_vkEndCommandBuffer>(load("vkEndCommandBuffer"));
+    out.CmdBeginRenderPass = reinterpret_cast<PFN_vkCmdBeginRenderPass>(load("vkCmdBeginRenderPass"));
+    out.CmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(load("vkCmdEndRenderPass"));
+    out.CreateFence = reinterpret_cast<PFN_vkCreateFence>(load("vkCreateFence"));
+    out.DestroyFence = reinterpret_cast<PFN_vkDestroyFence>(load("vkDestroyFence"));
+    out.WaitForFences = reinterpret_cast<PFN_vkWaitForFences>(load("vkWaitForFences"));
+    out.ResetFences = reinterpret_cast<PFN_vkResetFences>(load("vkResetFences"));
+    out.CreateVkSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(load("vkCreateSemaphore"));
+    out.DestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(load("vkDestroySemaphore"));
+    out.QueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(load("vkQueueSubmit"));
+
+    return out.DeviceWaitIdle != nullptr &&
+           out.CreateRenderPass != nullptr &&
+           out.DestroyRenderPass != nullptr &&
+           out.CreateImageView != nullptr &&
+           out.DestroyImageView != nullptr &&
+           out.CreateFramebuffer != nullptr &&
+           out.DestroyFramebuffer != nullptr &&
+           out.CreateCommandPool != nullptr &&
+           out.DestroyCommandPool != nullptr &&
+           out.AllocateCommandBuffers != nullptr &&
+           out.ResetCommandBuffer != nullptr &&
+           out.BeginCommandBuffer != nullptr &&
+           out.EndCommandBuffer != nullptr &&
+           out.CmdBeginRenderPass != nullptr &&
+           out.CmdEndRenderPass != nullptr &&
+           out.CreateFence != nullptr &&
+           out.DestroyFence != nullptr &&
+           out.WaitForFences != nullptr &&
+           out.ResetFences != nullptr &&
+           out.CreateVkSemaphore != nullptr &&
+           out.DestroySemaphore != nullptr &&
+           out.QueueSubmit != nullptr;
+}
+
 void CleanupBackendLocked() {
+    if (g_backend == BackendKind::Vulkan &&
+        g_vk_device != VK_NULL_HANDLE &&
+        g_vk_dispatch.DeviceWaitIdle != nullptr) {
+        g_vk_dispatch.DeviceWaitIdle(g_vk_device);
+    }
+
     {
         std::lock_guard<std::mutex> ctx_lock(g_imgui_ctx_mutex);
         if (g_imgui_ctx_ready) {
@@ -332,6 +530,12 @@ void CleanupBackendLocked() {
                 ImGui_ImplDX11_Shutdown();
             } else if (g_backend == BackendKind::Dx12) {
                 ImGui_ImplDX12_Shutdown();
+            } else if (g_backend == BackendKind::OpenGL) {
+                if (DynamicWglGetCurrentContext() != nullptr) {
+                    ImGui_ImplOpenGL3_Shutdown();
+                }
+            } else if (g_backend == BackendKind::Vulkan) {
+                ImGui_ImplVulkan_Shutdown();
             }
             ImGui_ImplWin32_Shutdown();
             ImGui::DestroyContext();
@@ -386,6 +590,46 @@ void CleanupBackendLocked() {
 
     g_dx12_active_queue = nullptr;
     g_dx12_fence_last_value = 0;
+
+    g_gl_context = nullptr;
+    g_gl_hwnd = nullptr;
+
+    if (g_vk_device != VK_NULL_HANDLE) {
+        for (auto& slot : g_vk_frames) {
+            if (slot.framebuffer != VK_NULL_HANDLE && g_vk_dispatch.DestroyFramebuffer != nullptr) {
+                g_vk_dispatch.DestroyFramebuffer(g_vk_device, slot.framebuffer, nullptr);
+            }
+            if (slot.image_view != VK_NULL_HANDLE && g_vk_dispatch.DestroyImageView != nullptr) {
+                g_vk_dispatch.DestroyImageView(g_vk_device, slot.image_view, nullptr);
+            }
+            if (slot.cmd_pool != VK_NULL_HANDLE && g_vk_dispatch.DestroyCommandPool != nullptr) {
+                g_vk_dispatch.DestroyCommandPool(g_vk_device, slot.cmd_pool, nullptr);
+            }
+            if (slot.fence != VK_NULL_HANDLE && g_vk_dispatch.DestroyFence != nullptr) {
+                g_vk_dispatch.DestroyFence(g_vk_device, slot.fence, nullptr);
+            }
+            if (slot.semaphore != VK_NULL_HANDLE && g_vk_dispatch.DestroySemaphore != nullptr) {
+                g_vk_dispatch.DestroySemaphore(g_vk_device, slot.semaphore, nullptr);
+            }
+        }
+        if (g_vk_render_pass != VK_NULL_HANDLE && g_vk_dispatch.DestroyRenderPass != nullptr) {
+            g_vk_dispatch.DestroyRenderPass(g_vk_device, g_vk_render_pass, nullptr);
+        }
+    }
+    g_vk_frames.clear();
+    g_vk_render_pass = VK_NULL_HANDLE;
+    g_vk_instance = VK_NULL_HANDLE;
+    g_vk_physical_device = VK_NULL_HANDLE;
+    g_vk_device = VK_NULL_HANDLE;
+    g_vk_queue = VK_NULL_HANDLE;
+    g_vk_queue_family = 0;
+    g_vk_api_version = VK_API_VERSION_1_0;
+    g_vk_swapchain = VK_NULL_HANDLE;
+    g_vk_hwnd = nullptr;
+    g_vk_format = VK_FORMAT_UNDEFINED;
+    g_vk_extent = {};
+    g_vk_dispatch = {};
+
     g_backend = BackendKind::None;
 }
 
@@ -401,7 +645,7 @@ bool EnsureDx11Ready(IDXGISwapChain* swap_chain) {
         if (FAILED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
             return false;
         }
-    } else if (g_backend == BackendKind::Dx12) {
+    } else if (g_backend != BackendKind::None && g_backend != BackendKind::Dx11) {
         dev->Release();
         CleanupBackendLocked();
         if (FAILED(swap_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) || dev == nullptr) {
@@ -830,6 +1074,295 @@ void DrawOverlayUi(
     }
 }
 
+bool PollOverlayInputAndCheckVisibility(OverlayState& state, bool& out_menu_open) {
+    if (g_close_requested_atomic.exchange(false, std::memory_order_relaxed)) {
+        state.SetMenuOpen(false);
+    }
+
+    const bool hotkey_down = PollKeyboardHotkey();
+    const bool chord_down = PollControllerChord();
+    state.UpdateToggleInputs(hotkey_down, chord_down);
+
+    out_menu_open = state.IsMenuOpen();
+    g_menu_open_atomic.store(out_menu_open, std::memory_order_relaxed);
+
+    if (!out_menu_open && state.HudMode() == ipc::OverlayHudMode::Hidden) {
+        g_want_capture_mouse.store(false, std::memory_order_relaxed);
+        g_want_capture_keyboard.store(false, std::memory_order_relaxed);
+        return false;
+    }
+
+    return true;
+}
+
+bool EnsureOpenGLReady(HWND hwnd, HGLRC hglrc) {
+    if (hwnd == nullptr || hglrc == nullptr || hglrc == g_gl_failed_context) {
+        return false;
+    }
+
+    if (g_backend == BackendKind::OpenGL && g_gl_context == hglrc && g_gl_hwnd == hwnd) {
+        return true;
+    }
+
+    if (g_backend != BackendKind::None) {
+        CleanupBackendLocked();
+    }
+
+    g_gl_context = hglrc;
+    g_gl_hwnd = hwnd;
+    g_backend = BackendKind::OpenGL;
+
+    InstallWndProcIfNeeded(hwnd);
+
+    bool init_ok = false;
+    {
+        std::lock_guard<std::mutex> ctx_lock(g_imgui_ctx_mutex);
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+        ApplyConsoleModeDarkStyle();
+
+        if (ImGui_ImplWin32_Init(hwnd) && ImGui_ImplOpenGL3_Init(nullptr)) {
+            g_imgui_ctx_ready = true;
+            init_ok = true;
+        }
+    }
+
+    if (!init_ok) {
+        CleanupBackendLocked();
+        g_gl_failed_context = hglrc;
+        return false;
+    }
+
+    return true;
+}
+
+bool EnsureVulkanReady(const VulkanOverlayFrameContext& ctx) {
+    if (ctx.instance == VK_NULL_HANDLE ||
+        ctx.physical_device == VK_NULL_HANDLE ||
+        ctx.device == VK_NULL_HANDLE ||
+        ctx.queue == VK_NULL_HANDLE ||
+        ctx.swapchain == VK_NULL_HANDLE ||
+        ctx.hwnd == nullptr ||
+        ctx.images == nullptr ||
+        ctx.image_count == 0u ||
+        ctx.extent.width == 0u ||
+        ctx.extent.height == 0u ||
+        ctx.get_instance_proc_addr == nullptr ||
+        ctx.get_device_proc_addr == nullptr ||
+        ctx.swapchain == g_vk_failed_swapchain) {
+        return false;
+    }
+
+    if (g_backend == BackendKind::Vulkan &&
+        g_vk_device == ctx.device &&
+        g_vk_swapchain == ctx.swapchain &&
+        g_vk_hwnd == ctx.hwnd &&
+        g_vk_format == ctx.image_format &&
+        g_vk_extent.width == ctx.extent.width &&
+        g_vk_extent.height == ctx.extent.height &&
+        g_vk_frames.size() == ctx.image_count &&
+        g_vk_render_pass != VK_NULL_HANDLE) {
+        g_vk_queue = ctx.queue;
+        return true;
+    }
+
+    if (g_backend != BackendKind::None) {
+        CleanupBackendLocked();
+    }
+
+    if (!LoadVulkanDispatch(ctx, g_vk_dispatch)) {
+        g_vk_failed_swapchain = ctx.swapchain;
+        return false;
+    }
+
+    g_vk_instance = ctx.instance;
+    g_vk_physical_device = ctx.physical_device;
+    g_vk_device = ctx.device;
+    g_vk_queue = ctx.queue;
+    g_vk_queue_family = ctx.queue_family_index;
+    g_vk_api_version = ctx.api_version != 0u ? ctx.api_version : VK_API_VERSION_1_0;
+    g_vk_swapchain = ctx.swapchain;
+    g_vk_hwnd = ctx.hwnd;
+    g_vk_format = ctx.image_format;
+    g_vk_extent = ctx.extent;
+    g_backend = BackendKind::Vulkan;
+
+    VkAttachmentDescription attachment{};
+    attachment.format = g_vk_format;
+    attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    attachment.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+    VkAttachmentReference color_ref{};
+    color_ref.attachment = 0;
+    color_ref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &color_ref;
+
+    VkSubpassDependency dependency{};
+    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependency.dstSubpass = 0;
+    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+    VkRenderPassCreateInfo rp_info{};
+    rp_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rp_info.attachmentCount = 1;
+    rp_info.pAttachments = &attachment;
+    rp_info.subpassCount = 1;
+    rp_info.pSubpasses = &subpass;
+    rp_info.dependencyCount = 1;
+    rp_info.pDependencies = &dependency;
+
+    if (g_vk_dispatch.CreateRenderPass(g_vk_device, &rp_info, nullptr, &g_vk_render_pass) != VK_SUCCESS ||
+        g_vk_render_pass == VK_NULL_HANDLE) {
+        const VkSwapchainKHR failed = ctx.swapchain;
+        CleanupBackendLocked();
+        g_vk_failed_swapchain = failed;
+        return false;
+    }
+
+    g_vk_frames.resize(ctx.image_count);
+    for (uint32_t i = 0; i < ctx.image_count; ++i) {
+        VulkanFrameSlot& slot = g_vk_frames[i];
+
+        VkImageViewCreateInfo view_info{};
+        view_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        view_info.image = ctx.images[i];
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = g_vk_format;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        view_info.subresourceRange.baseMipLevel = 0;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.baseArrayLayer = 0;
+        view_info.subresourceRange.layerCount = 1;
+        if (g_vk_dispatch.CreateImageView(g_vk_device, &view_info, nullptr, &slot.image_view) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+
+        VkFramebufferCreateInfo fb_info{};
+        fb_info.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fb_info.renderPass = g_vk_render_pass;
+        fb_info.attachmentCount = 1;
+        fb_info.pAttachments = &slot.image_view;
+        fb_info.width = g_vk_extent.width;
+        fb_info.height = g_vk_extent.height;
+        fb_info.layers = 1;
+        if (g_vk_dispatch.CreateFramebuffer(g_vk_device, &fb_info, nullptr, &slot.framebuffer) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+
+        VkCommandPoolCreateInfo cp_info{};
+        cp_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        cp_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cp_info.queueFamilyIndex = g_vk_queue_family;
+        if (g_vk_dispatch.CreateCommandPool(g_vk_device, &cp_info, nullptr, &slot.cmd_pool) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+
+        VkCommandBufferAllocateInfo cb_info{};
+        cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cb_info.commandPool = slot.cmd_pool;
+        cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cb_info.commandBufferCount = 1;
+        if (g_vk_dispatch.AllocateCommandBuffers(g_vk_device, &cb_info, &slot.cmd_buf) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+
+        VkFenceCreateInfo fence_info{};
+        fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fence_info.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+        if (g_vk_dispatch.CreateFence(g_vk_device, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+
+        VkSemaphoreCreateInfo sem_info{};
+        sem_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        if (g_vk_dispatch.CreateVkSemaphore(g_vk_device, &sem_info, nullptr, &slot.semaphore) != VK_SUCCESS) {
+            const VkSwapchainKHR failed = ctx.swapchain;
+            CleanupBackendLocked();
+            g_vk_failed_swapchain = failed;
+            return false;
+        }
+    }
+
+    InstallWndProcIfNeeded(ctx.hwnd);
+
+    bool init_ok = false;
+    {
+        std::lock_guard<std::mutex> ctx_lock(g_imgui_ctx_mutex);
+        IMGUI_CHECKVERSION();
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
+        ApplyConsoleModeDarkStyle();
+
+        VkImGuiLoaderContext loader_ctx{};
+        loader_ctx.instance = g_vk_instance;
+        loader_ctx.device = g_vk_device;
+        loader_ctx.get_instance_proc_addr = g_vk_dispatch.GetInstanceProcAddr;
+        loader_ctx.get_device_proc_addr = g_vk_dispatch.GetDeviceProcAddr;
+
+        if (ImGui_ImplWin32_Init(ctx.hwnd) &&
+            ImGui_ImplVulkan_LoadFunctions(g_vk_api_version, &VkImGuiLoader, &loader_ctx)) {
+            ImGui_ImplVulkan_InitInfo init_info{};
+            init_info.ApiVersion = g_vk_api_version;
+            init_info.Instance = g_vk_instance;
+            init_info.PhysicalDevice = g_vk_physical_device;
+            init_info.Device = g_vk_device;
+            init_info.QueueFamily = g_vk_queue_family;
+            init_info.Queue = g_vk_queue;
+            init_info.RenderPass = g_vk_render_pass;
+            init_info.MinImageCount = std::max(2u, ctx.min_image_count);
+            init_info.ImageCount = std::max(init_info.MinImageCount, ctx.image_count);
+            init_info.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+            init_info.DescriptorPoolSize = 8;
+
+            if (ImGui_ImplVulkan_Init(&init_info)) {
+                g_imgui_ctx_ready = true;
+                init_ok = true;
+            }
+        }
+    }
+
+    if (!init_ok) {
+        const VkSwapchainKHR failed = ctx.swapchain;
+        CleanupBackendLocked();
+        g_vk_failed_swapchain = failed;
+        return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 void RegisterD3D12CommandQueue(ID3D12Device* device, ID3D12CommandQueue* queue) {
@@ -862,20 +1395,8 @@ void RenderFrame(
         return;
     }
 
-    if (g_close_requested_atomic.exchange(false, std::memory_order_relaxed)) {
-        state.SetMenuOpen(false);
-    }
-
-    const bool hotkey_down = PollKeyboardHotkey();
-    const bool chord_down = PollControllerChord();
-    state.UpdateToggleInputs(hotkey_down, chord_down);
-
-    const bool menu_open = state.IsMenuOpen();
-    g_menu_open_atomic.store(menu_open, std::memory_order_relaxed);
-
-    if (!menu_open && state.HudMode() == ipc::OverlayHudMode::Hidden) {
-        g_want_capture_mouse.store(false, std::memory_order_relaxed);
-        g_want_capture_keyboard.store(false, std::memory_order_relaxed);
+    bool menu_open = false;
+    if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
         return;
     }
 
@@ -977,10 +1498,220 @@ void RenderFrame(
     }
 }
 
+void OnOpenGLContextDeleting(HGLRC hglrc) {
+    if (hglrc == nullptr) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_gl_failed_context == hglrc) {
+        g_gl_failed_context = nullptr;
+    }
+    if (g_backend == BackendKind::OpenGL && g_gl_context == hglrc) {
+        CleanupBackendLocked();
+    }
+}
+
+void RenderOpenGLFrame(
+    HDC hdc,
+    const PacerTelemetry& telemetry,
+    uint32_t active_flags,
+    OverlayState& state,
+    bool& out_config_changed) {
+    out_config_changed = false;
+    if (hdc == nullptr || !state.IsOverlayEnabled()) {
+        g_menu_open_atomic.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    const HWND hwnd = WindowFromDC(hdc);
+    const HGLRC hglrc = DynamicWglGetCurrentContext();
+    if (hwnd == nullptr || hglrc == nullptr) {
+        return;
+    }
+
+    bool menu_open = false;
+    if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (!EnsureOpenGLReady(hwnd, hglrc)) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> ctx_lock(g_imgui_ctx_mutex);
+        if (!g_imgui_ctx_ready) {
+            return;
+        }
+
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.MouseDrawCursor = menu_open;
+
+        ImGui::NewFrame();
+        DrawOverlayUi(ipc::GraphicsApi::OpenGL, telemetry, active_flags, state, out_config_changed);
+        ImGui::Render();
+
+        g_menu_open_atomic.store(state.IsMenuOpen(), std::memory_order_relaxed);
+        g_want_capture_mouse.store(state.IsMenuOpen() && io.WantCaptureMouse, std::memory_order_relaxed);
+        g_want_capture_keyboard.store(state.IsMenuOpen() && io.WantCaptureKeyboard, std::memory_order_relaxed);
+    }
+
+    auto gl_get_int = reinterpret_cast<GlGetIntegervFn>(DynamicGlGetProc("glGetIntegerv"));
+    auto gl_bind_fbo = reinterpret_cast<GlBindFramebufferFn>(DynamicGlGetProc("glBindFramebuffer"));
+    int prev_fbo = 0;
+    bool restore_fbo = false;
+    if (gl_get_int != nullptr && gl_bind_fbo != nullptr) {
+        gl_get_int(kGlDrawFramebufferBinding, &prev_fbo);
+        if (prev_fbo != 0) {
+            gl_bind_fbo(kGlFramebuffer, 0u);
+            restore_fbo = true;
+        }
+    }
+
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+    if (restore_fbo) {
+        gl_bind_fbo(kGlFramebuffer, static_cast<unsigned int>(prev_fbo));
+    }
+}
+
+void OnVulkanSwapchainDestroying(VkDevice device, VkSwapchainKHR swapchain) {
+    if (swapchain == VK_NULL_HANDLE) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_vk_failed_swapchain == swapchain) {
+        g_vk_failed_swapchain = VK_NULL_HANDLE;
+    }
+    if (g_backend == BackendKind::Vulkan &&
+        g_vk_swapchain == swapchain &&
+        (device == VK_NULL_HANDLE || g_vk_device == device)) {
+        CleanupBackendLocked();
+    }
+}
+
+void OnVulkanDeviceDestroying(VkDevice device) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (g_backend == BackendKind::Vulkan && g_vk_device == device) {
+        CleanupBackendLocked();
+        g_vk_failed_swapchain = VK_NULL_HANDLE;
+    }
+}
+
+VkSemaphore RenderVulkanFrame(
+    const VulkanOverlayFrameContext& ctx,
+    const PacerTelemetry& telemetry,
+    uint32_t active_flags,
+    OverlayState& state,
+    bool& out_config_changed) {
+    out_config_changed = false;
+    if (!state.IsOverlayEnabled()) {
+        g_menu_open_atomic.store(false, std::memory_order_relaxed);
+        return VK_NULL_HANDLE;
+    }
+
+    bool menu_open = false;
+    if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
+        return VK_NULL_HANDLE;
+    }
+
+    std::lock_guard<std::mutex> lock(g_overlay_mutex);
+    if (!EnsureVulkanReady(ctx) || ctx.image_index >= g_vk_frames.size()) {
+        return VK_NULL_HANDLE;
+    }
+
+    {
+        std::lock_guard<std::mutex> ctx_lock(g_imgui_ctx_mutex);
+        if (!g_imgui_ctx_ready) {
+            return VK_NULL_HANDLE;
+        }
+
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+
+        ImGuiIO& io = ImGui::GetIO();
+        io.MouseDrawCursor = menu_open;
+
+        ImGui::NewFrame();
+        DrawOverlayUi(ipc::GraphicsApi::Vulkan, telemetry, active_flags, state, out_config_changed);
+        ImGui::Render();
+
+        g_menu_open_atomic.store(state.IsMenuOpen(), std::memory_order_relaxed);
+        g_want_capture_mouse.store(state.IsMenuOpen() && io.WantCaptureMouse, std::memory_order_relaxed);
+        g_want_capture_keyboard.store(state.IsMenuOpen() && io.WantCaptureKeyboard, std::memory_order_relaxed);
+    }
+
+    VulkanFrameSlot& frame = g_vk_frames[ctx.image_index];
+    if (g_vk_dispatch.WaitForFences(g_vk_device, 1u, &frame.fence, VK_TRUE, 1000000000ULL) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+    if (g_vk_dispatch.ResetCommandBuffer(frame.cmd_buf, 0u) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (g_vk_dispatch.BeginCommandBuffer(frame.cmd_buf, &begin_info) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    VkRenderPassBeginInfo rp_begin{};
+    rp_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rp_begin.renderPass = g_vk_render_pass;
+    rp_begin.framebuffer = frame.framebuffer;
+    rp_begin.renderArea.offset = { 0, 0 };
+    rp_begin.renderArea.extent = g_vk_extent;
+
+    g_vk_dispatch.CmdBeginRenderPass(frame.cmd_buf, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), frame.cmd_buf);
+    g_vk_dispatch.CmdEndRenderPass(frame.cmd_buf);
+
+    if (g_vk_dispatch.EndCommandBuffer(frame.cmd_buf) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    if (g_vk_dispatch.ResetFences(g_vk_device, 1u, &frame.fence) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    std::vector<VkPipelineStageFlags> wait_stages;
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    if (ctx.wait_semaphore_count > 0u && ctx.wait_semaphores != nullptr) {
+        wait_stages.assign(ctx.wait_semaphore_count, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+        submit.waitSemaphoreCount = ctx.wait_semaphore_count;
+        submit.pWaitSemaphores = ctx.wait_semaphores;
+        submit.pWaitDstStageMask = wait_stages.data();
+    }
+    submit.commandBufferCount = 1u;
+    submit.pCommandBuffers = &frame.cmd_buf;
+    submit.signalSemaphoreCount = 1u;
+    submit.pSignalSemaphores = &frame.semaphore;
+
+    if (g_vk_dispatch.QueueSubmit(g_vk_queue, 1u, &submit, frame.fence) != VK_SUCCESS) {
+        return VK_NULL_HANDLE;
+    }
+
+    return frame.semaphore;
+}
+
 void Shutdown() {
     {
         std::lock_guard<std::mutex> lock(g_overlay_mutex);
         CleanupBackendLocked();
+        g_gl_failed_context = nullptr;
+        g_vk_failed_swapchain = VK_NULL_HANDLE;
     }
     {
         std::lock_guard<std::mutex> q_lock(g_dx12_queue_mutex);
