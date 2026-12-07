@@ -41,7 +41,6 @@ struct VulkanOverlayFrameContext {
     PFN_vkGetDeviceProcAddr get_device_proc_addr = nullptr;
 };
 
-void RegisterD3D12CommandQueue(ID3D12Device* device, ID3D12CommandQueue* queue);
 void OnBeforeResizeBuffers(IDXGISwapChain* swap_chain);
 void RenderFrame(
     IDXGISwapChain* swap_chain,
@@ -49,8 +48,7 @@ void RenderFrame(
     const PacerTelemetry& telemetry,
     uint32_t active_flags,
     OverlayState& state,
-    bool& out_config_changed,
-    bool poll_input = true);
+    bool& out_config_changed);
 
 void OnOpenGLContextDeleting(HGLRC hglrc);
 void RenderOpenGLFrame(

@@ -2,37 +2,81 @@ using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using ConsoleModePro.Models;
 using ConsoleModePro.Services.Interfaces;
-using Microsoft.Win32;
 using OpenFileDialog = Microsoft.Win32.OpenFileDialog;
 
 namespace ConsoleModePro.UI;
 
 public partial class AddGameDialog : Window
 {
+    private sealed class SteamGameItemViewModel
+    {
+        public required DiscoveredGame Game { get; init; }
+        public string DisplayName => Game.DisplayName;
+        public string Subtitle => string.IsNullOrWhiteSpace(Game.SteamAppId)
+            ? Game.ExeName
+            : $"{Game.ExeName}  •  Steam App {Game.SteamAppId}";
+        public Visibility AntiCheatBadgeVisibility => Game.HasAntiCheatWarning ? Visibility.Visible : Visibility.Collapsed;
+        public string AntiCheatNote => Game.AntiCheatNote ?? string.Empty;
+    }
+
     private readonly IProcessWatcher _processWatcher;
     private readonly INativeEngineService _nativeEngine;
+    private readonly IGameLibraryScanner? _gameLibraryScanner;
+
+    private IReadOnlyList<SteamGameItemViewModel> _allSteamGames = [];
+    private IReadOnlyList<RunningAppInfo> _allRunningApps = [];
     private string _lastAutoFilledDisplayName = string.Empty;
     private string _candidateExePath = string.Empty;
+    private string _candidateSteamAppId = string.Empty;
 
-    public AddGameDialog(IProcessWatcher processWatcher, INativeEngineService nativeEngine)
+    public AddGameDialog(
+        IProcessWatcher processWatcher,
+        INativeEngineService nativeEngine,
+        IGameLibraryScanner? gameLibraryScanner = null)
     {
         _processWatcher = processWatcher;
         _nativeEngine = nativeEngine;
+        _gameLibraryScanner = gameLibraryScanner;
+
         InitializeComponent();
+
+        LoadSteamGames();
         LoadRunningApps();
+
+        if (_allSteamGames.Count > 0)
+        {
+            SteamTabRadio.IsChecked = true;
+        }
+        else
+        {
+            RunningTabRadio.IsChecked = true;
+        }
+
+        UpdateActiveListView();
     }
 
     public string SelectedExeName { get; private set; } = string.Empty;
     public string SelectedDisplayName { get; private set; } = string.Empty;
 
-    /// <summary>Full executable path when known (Browse, or resolved from the running process); otherwise empty.</summary>
+    /// <summary>Full executable path when known (Steam scan, Browse, or resolved from the running process); otherwise empty.</summary>
     public string SelectedExePath { get; private set; } = string.Empty;
+
+    /// <summary>Steam App ID when selected from the Steam Library tab; otherwise empty.</summary>
+    public string SelectedSteamAppId { get; private set; } = string.Empty;
 
     internal static string ResolveExePathForName(string candidatePath, string exeName) =>
         !string.IsNullOrWhiteSpace(candidatePath) &&
         string.Equals(Path.GetFileName(candidatePath), Path.GetFileName(exeName?.Trim() ?? string.Empty), StringComparison.OrdinalIgnoreCase)
             ? candidatePath
+            : string.Empty;
+
+    internal static string ResolveSteamAppIdForName(string candidateSteamAppId, string candidateExePath, string exeName) =>
+        !string.IsNullOrWhiteSpace(candidateSteamAppId) &&
+        !string.IsNullOrWhiteSpace(candidateExePath) &&
+        string.Equals(Path.GetFileName(candidateExePath), Path.GetFileName(exeName?.Trim() ?? string.Empty), StringComparison.OrdinalIgnoreCase)
+            ? candidateSteamAppId.Trim()
             : string.Empty;
 
     private static string TryGetProcessPath(int processId)
@@ -57,7 +101,7 @@ public partial class AddGameDialog : Window
         string trimmed = rawInput?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(trimmed))
         {
-            return (false, null, showEmptyError ? "Choose a running game or browse for a .exe file." : null);
+            return (false, null, showEmptyError ? "Choose a Steam game, running app, or browse for a .exe file." : null);
         }
 
         string normalizedExe = Path.GetFileName(trimmed);
@@ -76,15 +120,115 @@ public partial class AddGameDialog : Window
         return (true, normalizedExe, null);
     }
 
+    private void LoadSteamGames()
+    {
+        if (_gameLibraryScanner is null)
+        {
+            _allSteamGames = [];
+            return;
+        }
+
+        try
+        {
+            _allSteamGames = _gameLibraryScanner.ScanInstalledSteamGames()
+                .Select(g => new SteamGameItemViewModel { Game = g })
+                .ToList();
+        }
+        catch
+        {
+            _allSteamGames = [];
+        }
+    }
+
     private void LoadRunningApps()
     {
-        IReadOnlyList<RunningAppInfo> apps = _processWatcher.GetRunningWindowedApps();
-        RunningAppsList.ItemsSource = apps;
+        _allRunningApps = _processWatcher.GetRunningWindowedApps();
+    }
+
+    private void ApplyFilterAndEmptyHint()
+    {
+        if (SteamGamesList is null || RunningAppsList is null || EmptyListHintText is null)
+        {
+            return;
+        }
+
+        string query = SearchTextBox?.Text?.Trim() ?? string.Empty;
+        bool showSteam = SteamTabRadio?.IsChecked == true;
+
+        if (showSteam)
+        {
+            List<SteamGameItemViewModel> filtered = string.IsNullOrWhiteSpace(query)
+                ? _allSteamGames.ToList()
+                : _allSteamGames.Where(item =>
+                    item.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    item.Game.ExeName.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+            SteamGamesList.ItemsSource = filtered;
+            EmptyListHintText.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            EmptyListHintText.Text = _allSteamGames.Count == 0
+                ? "No installed Steam games detected — switch to Running Apps or click Browse .exe…"
+                : "No Steam games match your filter.";
+        }
+        else
+        {
+            List<RunningAppInfo> filtered = string.IsNullOrWhiteSpace(query)
+                ? _allRunningApps.ToList()
+                : _allRunningApps.Where(app =>
+                    app.WindowTitle.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                    app.ExeName.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+
+            RunningAppsList.ItemsSource = filtered;
+            EmptyListHintText.Visibility = filtered.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            EmptyListHintText.Text = _allRunningApps.Count == 0
+                ? "No running windows found — launch your game or click Browse .exe…"
+                : "No running apps match your filter.";
+        }
+    }
+
+    private void UpdateActiveListView()
+    {
+        if (SteamGamesList is null || RunningAppsList is null)
+        {
+            return;
+        }
+
+        bool showSteam = SteamTabRadio?.IsChecked == true;
+        SteamGamesList.Visibility = showSteam ? Visibility.Visible : Visibility.Collapsed;
+        RunningAppsList.Visibility = showSteam ? Visibility.Collapsed : Visibility.Visible;
+        ApplyFilterAndEmptyHint();
+    }
+
+    private void SourceTab_Changed(object sender, RoutedEventArgs e)
+    {
+        UpdateActiveListView();
+    }
+
+    private void SearchTextBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (SearchPlaceholderText is not null)
+        {
+            SearchPlaceholderText.Visibility = string.IsNullOrEmpty(SearchTextBox.Text)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        }
+
+        ApplyFilterAndEmptyHint();
     }
 
     private void RefreshAppsButton_Click(object sender, RoutedEventArgs e)
     {
-        LoadRunningApps();
+        if (SteamTabRadio?.IsChecked == true)
+        {
+            LoadSteamGames();
+        }
+        else
+        {
+            LoadRunningApps();
+        }
+
+        ApplyFilterAndEmptyHint();
     }
 
     private void BrowseExeButton_Click(object sender, RoutedEventArgs e)
@@ -100,6 +244,7 @@ public partial class AddGameDialog : Window
         {
             string fileName = Path.GetFileName(dialog.FileName);
             _candidateExePath = dialog.FileName;
+            _candidateSteamAppId = string.Empty;
             ExeNameTextBox.Text = fileName;
             if (string.IsNullOrWhiteSpace(DisplayNameTextBox.Text) ||
                 string.Equals(DisplayNameTextBox.Text.Trim(), _lastAutoFilledDisplayName, StringComparison.Ordinal))
@@ -111,11 +256,32 @@ public partial class AddGameDialog : Window
         }
     }
 
+    private void SteamGamesList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (SteamGamesList.SelectedItem is SteamGameItemViewModel item)
+        {
+            _candidateExePath = item.Game.ExePath;
+            _candidateSteamAppId = item.Game.SteamAppId ?? string.Empty;
+            ExeNameTextBox.Text = item.Game.ExeName;
+            DisplayNameTextBox.Text = item.Game.DisplayName;
+            _lastAutoFilledDisplayName = item.Game.DisplayName;
+        }
+    }
+
+    private void SteamGamesList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (SteamGamesList.SelectedItem is SteamGameItemViewModel)
+        {
+            TryConfirmSelection();
+        }
+    }
+
     private void RunningAppsList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (RunningAppsList.SelectedItem is RunningAppInfo app)
         {
             _candidateExePath = TryGetProcessPath(app.ProcessId);
+            _candidateSteamAppId = string.Empty;
             ExeNameTextBox.Text = app.ExeName;
             DisplayNameTextBox.Text = app.WindowTitle;
             _lastAutoFilledDisplayName = app.WindowTitle;
@@ -161,6 +327,7 @@ public partial class AddGameDialog : Window
         SelectedExeName = exeName;
         SelectedDisplayName = displayName;
         SelectedExePath = ResolveExePathForName(_candidateExePath, exeName);
+        SelectedSteamAppId = ResolveSteamAppIdForName(_candidateSteamAppId, _candidateExePath, exeName);
         DialogResult = true;
         Close();
     }

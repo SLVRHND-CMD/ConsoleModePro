@@ -95,8 +95,7 @@ public sealed class NativeEngineService : INativeEngineService
                     new RationalFps(block.OverlayTargetFpsNum, block.OverlayTargetFpsDen == 0 ? 1u : block.OverlayTargetFpsDen),
                     (NativePacingMode)block.OverlayPacingMode,
                     (NativeOverlayHudMode)block.OverlayHudMode,
-                    block.OverlayVisible != 0,
-                    (NativeFeatureFlags)block.OverlayFeatureFlags)
+                    block.OverlayVisible != 0)
                 : null;
 
             return new NativeEngineStatus(
@@ -109,10 +108,7 @@ public sealed class NativeEngineService : INativeEngineService
                 block.LastFrameTimeUs / 1000.0,
                 receiving,
                 (NativeFeatureFlags)block.ActiveFlags,
-                overlayOverride,
-                block.PresentedFpsX100 / 100.0,
-                block.GeneratedFrameCount,
-                (NativePostProcessStateFlags)block.PostProcessStateFlags);
+                overlayOverride);
         }
     }
 
@@ -120,8 +116,7 @@ public sealed class NativeEngineService : INativeEngineService
         string exeName,
         RationalFps targetFps,
         NativePacingMode pacingMode,
-        NativeFeatureFlags flags,
-        uint sharpnessPercent = 50)
+        NativeFeatureFlags flags)
     {
         string normalized = NormalizeExeName(exeName);
         if (IsProtectedExecutable(normalized))
@@ -145,7 +140,7 @@ public sealed class NativeEngineService : INativeEngineService
             }
 
             (uint pid, long startTicks) = procIdentity.Value;
-            WriteIpcConfig(pid, targetFps, pacingMode, flags, sharpnessPercent, resetOverlayOverrides: true);
+            WriteIpcConfig(pid, targetFps, pacingMode, flags, resetOverlayOverrides: true);
 
             if (!File.Exists(_hookDllPath))
             {
@@ -166,7 +161,7 @@ public sealed class NativeEngineService : INativeEngineService
             }
 
             _logger.Info("NativeEngine",
-                $"Attached to '{normalized}' (PID {pid}) -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}, sharp={sharpnessPercent}%.");
+                $"Attached to '{normalized}' (PID {pid}) -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
             return new NativeAttachResult(true, pid, $"Hook active on {normalized} (PID {pid}).");
         }
     }
@@ -174,8 +169,7 @@ public sealed class NativeEngineService : INativeEngineService
     public bool UpdateActiveConfig(
         RationalFps targetFps,
         NativePacingMode pacingMode,
-        NativeFeatureFlags flags,
-        uint sharpnessPercent = 50)
+        NativeFeatureFlags flags)
     {
         lock (_sync)
         {
@@ -190,9 +184,9 @@ public sealed class NativeEngineService : INativeEngineService
                 return false;
             }
 
-            WriteIpcConfig(block.TargetPid, targetFps, pacingMode, flags, sharpnessPercent, resetOverlayOverrides: false);
+            WriteIpcConfig(block.TargetPid, targetFps, pacingMode, flags, resetOverlayOverrides: false);
             _logger.Info("NativeEngine",
-                $"Updated active config for PID {block.TargetPid} -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}, sharp={sharpnessPercent}%.");
+                $"Updated active config for PID {block.TargetPid} -> {targetFps.Numerator}/{targetFps.Denominator} FPS, mode={pacingMode}, flags={flags}.");
             return true;
         }
     }
@@ -206,7 +200,7 @@ public sealed class NativeEngineService : INativeEngineService
                 return;
             }
 
-            WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None, 50, resetOverlayOverrides: true);
+            WriteIpcConfig(0, new RationalFps(0, 1), NativePacingMode.HybridWait, NativeFeatureFlags.None, resetOverlayOverrides: true);
             PruneExitedProcesses();
         }
     }
@@ -231,8 +225,7 @@ public sealed class NativeEngineService : INativeEngineService
                 Magic = NativeIpcBlock.IpcMagic,
                 Version = NativeIpcBlock.IpcVersion,
                 ConfigSequence = ++_configSequence,
-                TargetFpsDen = 1,
-                SharpnessPercent = 50
+                TargetFpsDen = 1
             };
             _accessor.Write(0, ref initBlock);
             return true;
@@ -249,7 +242,6 @@ public sealed class NativeEngineService : INativeEngineService
         RationalFps targetFps,
         NativePacingMode pacingMode,
         NativeFeatureFlags flags,
-        uint sharpnessPercent,
         bool resetOverlayOverrides)
     {
         if (_accessor is null)
@@ -265,12 +257,10 @@ public sealed class NativeEngineService : INativeEngineService
         block.TargetFpsDen = targetFps.Denominator == 0 ? 1u : targetFps.Denominator;
         block.PacingMode = (uint)pacingMode;
         block.Flags = (uint)flags;
-        block.SharpnessPercent = Math.Clamp(sharpnessPercent, 0u, 100u);
         if (resetOverlayOverrides)
         {
             block.OverlayCommandSequence = 0;
             block.OverlayVisible = 0;
-            block.OverlayFeatureFlags = 0;
         }
         block.ConfigSequence = ++_configSequence;
         _accessor.Write(0, ref block);

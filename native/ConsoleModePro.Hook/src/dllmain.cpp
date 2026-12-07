@@ -2,7 +2,6 @@
 #include "hook_runtime.h"
 #include "opengl_hook.h"
 #include "overlay_renderer.h"
-#include "swapchain_processor.h"
 #include "vulkan_hook.h"
 
 #include <windows.h>
@@ -71,7 +70,6 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
 
             consolemode::hook_runtime::DisableAllHooks();
             consolemode::overlay::Shutdown();
-            consolemode::swapchain_processor::Shutdown();
             consolemode::dxgi_hook::Shutdown();
             consolemode::opengl_hook::Shutdown();
             consolemode::vulkan_hook::Shutdown();

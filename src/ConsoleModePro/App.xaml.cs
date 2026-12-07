@@ -108,7 +108,8 @@ public partial class App : Application
             new GameLauncher(_logger),
             new UpscalerManager(_logger),
             new UpscalerDownloader(_logger),
-            OpenLogsFolder);
+            OpenLogsFolder,
+            new SteamLibraryScanner(_logger));
 
         AppConfig config = _configStore.LoadConfig();
         bool startInTrayArg = e.Args.Any(arg =>

@@ -12,8 +12,6 @@ struct PacerTelemetry {
     uint64_t frame_count = 0;
     uint64_t last_frametime_us = 0;
     uint32_t avg_fps_x100 = 0;
-    uint32_t presented_fps_x100 = 0;
-    uint32_t post_process_state_flags = 0;
 };
 
 class FramePacer {

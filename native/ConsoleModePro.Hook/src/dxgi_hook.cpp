@@ -1,8 +1,7 @@
 #include "dxgi_hook.h"
 #include "hook_runtime.h"
 #include "overlay_renderer.h"
-#include "swapchain_processor.h"
-#include "consolemode/frame_gen_policy.h"
+#include "consolemode/dx12_queue_registry.h"
 #include "consolemode/swapchain_policy.h"
 
 #include <windows.h>
@@ -54,20 +53,7 @@ std::unordered_map<IDXGISwapChain*, SwapChainTrackInfo> g_tracked_swapchains;
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_in_internal_create{false};
 std::atomic<uint32_t> g_detected_api{static_cast<uint32_t>(ipc::GraphicsApi::Unknown)};
-std::atomic<int64_t> g_last_present_exit_ns{0};
-std::atomic<int64_t> g_last_real_present_ns{0};
-
-int64_t QueryTimeNs() {
-    static const int64_t kFreq = []() -> int64_t {
-        LARGE_INTEGER f{};
-        QueryPerformanceFrequency(&f);
-        return f.QuadPart > 0 ? f.QuadPart : 10'000'000LL;
-    }();
-
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return (now.QuadPart * 1'000'000'000LL) / kFreq;
-}
+thread_local bool t_in_internal_dx12_execute = false;
 
 bool IsFlipCompatibleFormat(DXGI_FORMAT fmt, bool& out_is_srgb) {
     out_is_srgb = false;
@@ -103,8 +89,8 @@ bool IsDirectX11Device(IUnknown* device) {
     return false;
 }
 
-void TryRegisterD3D12QueueIfPresent(IUnknown* maybe_queue) {
-    if (maybe_queue == nullptr) {
+void TryRegisterD3D12SwapChainQueue(IDXGISwapChain* swap_chain, IUnknown* maybe_queue) {
+    if (swap_chain == nullptr || maybe_queue == nullptr) {
         return;
     }
 
@@ -114,8 +100,10 @@ void TryRegisterD3D12QueueIfPresent(IUnknown* maybe_queue) {
         if (queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             ID3D12Device* dev = nullptr;
             if (SUCCEEDED(queue->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
-                overlay::RegisterD3D12CommandQueue(dev, queue);
-                swapchain_processor::RegisterD3D12CommandQueue(dev, queue);
+                GlobalDx12QueueRegistry().RegisterAuthoritativeSwapChainQueue(
+                    reinterpret_cast<uintptr_t>(swap_chain),
+                    reinterpret_cast<uintptr_t>(dev),
+                    reinterpret_cast<uintptr_t>(queue));
                 dev->Release();
             }
         }
@@ -212,7 +200,6 @@ ipc::GraphicsApi DetectSwapChainApi(IDXGISwapChain* swap_chain) {
 struct DxgiOverlayContext {
     IDXGISwapChain* swap_chain = nullptr;
     ipc::GraphicsApi api = ipc::GraphicsApi::Unknown;
-    bool poll_input = true;
 };
 
 void DxgiOverlayCallback(
@@ -232,8 +219,7 @@ void DxgiOverlayCallback(
         telemetry,
         active_flags,
         state,
-        out_config_changed,
-        ctx->poll_input);
+        out_config_changed);
 }
 
 UINT ComputePresentFlagsForSync(IDXGISwapChain* self, UINT sync_interval, UINT raw_flags, bool has_allow_tearing) {
@@ -292,12 +278,6 @@ HRESULT ExecuteDxgiPresentPipeline(
         WaitForSingleObjectEx(owned_waitable, 50, FALSE);
     }
 
-    const int64_t entry_ns = QueryTimeNs();
-    const int64_t prev_exit_ns = g_last_present_exit_ns.load(std::memory_order_relaxed);
-    const int64_t game_work_ns = prev_exit_ns > 0 ? std::max<int64_t>(0, entry_ns - prev_exit_ns) : 0;
-    const int64_t prev_real_ns = g_last_real_present_ns.exchange(entry_ns, std::memory_order_relaxed);
-    const int64_t measured_real_interval_ns = prev_real_ns > 0 ? std::max<int64_t>(0, entry_ns - prev_real_ns) : 0;
-
     ipc::GraphicsApi api = static_cast<ipc::GraphicsApi>(g_detected_api.load(std::memory_order_relaxed));
     if (api == ipc::GraphicsApi::Unknown) {
         api = DetectSwapChainApi(self);
@@ -306,102 +286,11 @@ HRESULT ExecuteDxgiPresentPipeline(
         }
     }
 
-    hook_runtime::PresentBoundaryState boundary = hook_runtime::BeginPresentBoundary(api, depth_before);
-    if (!boundary.should_process) {
-        const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
-        const HRESULT hr = call_original_present(sync_interval, final_flags);
-        g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
-        return hr;
-    }
-
-    const uint32_t fg_flag = boundary.fg_x2_enabled ? ipc::FlagFrameGenX2 : 0u;
-    const uint32_t cas_flag = boundary.cas_enabled ? ipc::FlagSpatialSharpen : 0u;
-    const bool fg_want = policy::ShouldRunFrameGen2x(api, fg_flag, is_present_test, depth_before);
-    const bool cas_want = policy::ShouldRunSpatialSharpen(
-        api,
-        cas_flag,
-        boundary.sharpness_percent,
-        is_present_test,
-        depth_before);
-
-    if (fg_want) {
-        const swapchain_processor::MidFrameResult mid_res =
-            swapchain_processor::PrepareFrameGenMidFrame(self, api, cas_want, boundary.sharpness_percent);
-
-        if (mid_res == swapchain_processor::MidFrameResult::Generated) {
-            const uint32_t pp_flags = ipc::PostProcessFg2xActive |
-                                      (cas_want ? ipc::PostProcessCasActive : 0u);
-            const uint32_t presented_fps_x100 = policy::ComputePresentedFpsX100(boundary.telemetry.avg_fps_x100, true);
-            boundary.telemetry.post_process_state_flags = pp_flags;
-            boundary.telemetry.presented_fps_x100 = presented_fps_x100;
-
-            DxgiOverlayContext mid_ctx{ self, api, false };
-            hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &mid_ctx, false);
-
-            const UINT mid_flags = ComputePresentFlagsForSync(self, 0u, flags, has_allow_tearing);
-            const HRESULT mid_hr = call_original_present(0u, mid_flags);
-            if (FAILED(mid_hr)) {
-                swapchain_processor::InvalidateHistory();
-                hook_runtime::FinishPresentBoundary(api, boundary.telemetry, boundary.telemetry.avg_fps_x100, 0u, ipc::PostProcessNone);
-                g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
-                return mid_hr;
-            }
-
-            const int64_t wait_ns = policy::ComputeMidFrameWaitNs(
-                boundary.target_interval_ns,
-                measured_real_interval_ns,
-                game_work_ns);
-            hook_runtime::PrecisionWaitNs(wait_ns);
-
-            swapchain_processor::PresentFrameGenRealFrame(self, api, cas_want, boundary.sharpness_percent);
-
-            DxgiOverlayContext real_ctx{ self, api, true };
-            hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &real_ctx, true);
-            hook_runtime::FinishPresentBoundary(api, boundary.telemetry, presented_fps_x100, 1u, pp_flags);
-
-            const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
-            const HRESULT real_hr = call_original_present(sync_interval, final_flags);
-            g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
-            return real_hr;
-        }
-
-        const bool priming = (mid_res == swapchain_processor::MidFrameResult::Priming);
-        const uint32_t pp_flags = priming
-            ? (ipc::PostProcessFg2xActive | (cas_want ? ipc::PostProcessCasActive : 0u))
-            : ipc::PostProcessUnsupported;
-        const uint32_t presented_fps_x100 = policy::ComputePresentedFpsX100(boundary.telemetry.avg_fps_x100, priming);
-        boundary.telemetry.post_process_state_flags = pp_flags;
-        boundary.telemetry.presented_fps_x100 = presented_fps_x100;
-
-        DxgiOverlayContext cb_ctx{ self, api, true };
-        hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &cb_ctx, true);
-        hook_runtime::FinishPresentBoundary(api, boundary.telemetry, presented_fps_x100, 0u, pp_flags);
-
-        const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
-        const HRESULT hr = call_original_present(sync_interval, final_flags);
-        g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
-        return hr;
-    }
-
-    swapchain_processor::InvalidateHistory();
-    uint32_t pp_flags = ipc::PostProcessNone;
-    if (cas_want) {
-        pp_flags = swapchain_processor::ApplyCasOnly(self, api, boundary.sharpness_percent)
-            ? ipc::PostProcessCasActive
-            : ipc::PostProcessUnsupported;
-    }
-
-    boundary.telemetry.post_process_state_flags = pp_flags;
-    boundary.telemetry.presented_fps_x100 = boundary.telemetry.avg_fps_x100;
-
-    DxgiOverlayContext cb_ctx{ self, api, true };
-    hook_runtime::DrawOverlayStep(boundary.telemetry, &DxgiOverlayCallback, &cb_ctx, true);
-    hook_runtime::FinishPresentBoundary(api, boundary.telemetry, boundary.telemetry.avg_fps_x100, 0u, pp_flags);
+    DxgiOverlayContext cb_ctx{ self, api };
+    hook_runtime::ProcessPresentBoundary(api, depth_before, &DxgiOverlayCallback, &cb_ctx);
 
     const UINT final_flags = ComputePresentFlagsForSync(self, sync_interval, flags, has_allow_tearing);
-    const HRESULT hr = call_original_present(sync_interval, final_flags);
-    g_last_present_exit_ns.store(QueryTimeNs(), std::memory_order_relaxed);
-    return hr;
+    return call_original_present(sync_interval, final_flags);
 }
 
 thread_local bool t_in_create_swapchain = false;
@@ -425,12 +314,16 @@ void STDMETHODCALLTYPE HookedExecuteCommandLists(
     ID3D12CommandQueue* self,
     UINT num_command_lists,
     ID3D12CommandList* const* command_lists) {
-    if (!g_in_internal_create.load(std::memory_order_relaxed) && self != nullptr) {
+    if (!g_in_internal_create.load(std::memory_order_relaxed) &&
+        !t_in_internal_dx12_execute &&
+        self != nullptr) {
         if (self->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             ID3D12Device* dev = nullptr;
             if (SUCCEEDED(self->GetDevice(__uuidof(ID3D12Device), reinterpret_cast<void**>(&dev))) && dev != nullptr) {
-                overlay::RegisterD3D12CommandQueue(dev, self);
-                swapchain_processor::RegisterD3D12CommandQueue(dev, self);
+                GlobalDx12QueueRegistry().ObserveExecuteCommandLists(
+                    reinterpret_cast<uintptr_t>(dev),
+                    reinterpret_cast<uintptr_t>(self),
+                    GetCurrentThreadId());
                 dev->Release();
             }
         }
@@ -477,7 +370,6 @@ HRESULT STDMETHODCALLTYPE HookedResizeBuffers(
     hook_runtime::ResetPacer();
 
     overlay::OnBeforeResizeBuffers(self);
-    swapchain_processor::OnBeforeResizeBuffers(self);
 
     uint32_t injected_flags = 0;
     {
@@ -497,21 +389,27 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
     IUnknown* pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
-    TryRegisterD3D12QueueIfPresent(pDevice);
-
-    if (g_in_internal_create.load(std::memory_order_relaxed) ||
-        t_in_create_swapchain ||
-        pDevice == nullptr ||
-        pDesc == nullptr ||
-        ppSwapChain == nullptr) {
+    if (g_in_internal_create.load(std::memory_order_relaxed)) {
         return g_orig_create_swapchain(self, pDevice, pDesc, ppSwapChain);
+    }
+
+    auto call_and_register = [&](DXGI_SWAP_CHAIN_DESC* desc) -> HRESULT {
+        const HRESULT hr = g_orig_create_swapchain(self, pDevice, desc, ppSwapChain);
+        if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr) {
+            TryRegisterD3D12SwapChainQueue(*ppSwapChain, pDevice);
+        }
+        return hr;
+    };
+
+    if (t_in_create_swapchain || pDevice == nullptr || pDesc == nullptr || ppSwapChain == nullptr) {
+        return call_and_register(pDesc);
     }
 
     ScopedCreateGuard guard;
 
     const HookConfigSnapshot cfg = hook_runtime::ReadConfigSnapshot();
     if (!cfg.applies_to_this_process || !IsDirectX11Device(pDevice)) {
-        return g_orig_create_swapchain(self, pDevice, pDesc, ppSwapChain);
+        return call_and_register(pDesc);
     }
 
     bool is_srgb = false;
@@ -535,7 +433,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
 
     const policy::SwapChainUpgradeDecision decision = policy::EvaluateSwapChainUpgrade(req);
     if (!decision.should_upgrade) {
-        return g_orig_create_swapchain(self, pDevice, pDesc, ppSwapChain);
+        return call_and_register(pDesc);
     }
 
     DXGI_SWAP_CHAIN_DESC upgraded_desc = *pDesc;
@@ -545,14 +443,14 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
     upgraded_desc.BufferCount = decision.target_buffer_count;
     upgraded_desc.Flags |= decision.injected_flags_mask;
 
-    HRESULT hr = g_orig_create_swapchain(self, pDevice, &upgraded_desc, ppSwapChain);
+    HRESULT hr = call_and_register(&upgraded_desc);
     if (SUCCEEDED(hr) && *ppSwapChain != nullptr) {
         TrackSwapChain(*ppSwapChain, decision, upgraded_desc.Flags);
         return hr;
     }
 
     // Retry unmodified descriptor so game startup never breaks if DXGI rejects the upgrade.
-    return g_orig_create_swapchain(self, pDevice, pDesc, ppSwapChain);
+    return call_and_register(pDesc);
 }
 
 HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
@@ -563,21 +461,28 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
     IDXGIOutput* pRestrictToOutput,
     IDXGISwapChain1** ppSwapChain) {
-    TryRegisterD3D12QueueIfPresent(pDevice);
-
-    if (g_in_internal_create.load(std::memory_order_relaxed) ||
-        t_in_create_swapchain ||
-        pDevice == nullptr ||
-        pDesc == nullptr ||
-        ppSwapChain == nullptr) {
+    if (g_in_internal_create.load(std::memory_order_relaxed)) {
         return g_orig_create_swapchain_for_hwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    }
+
+    auto call_and_register = [&](const DXGI_SWAP_CHAIN_DESC1* desc) -> HRESULT {
+        const HRESULT hr = g_orig_create_swapchain_for_hwnd(
+            self, pDevice, hWnd, desc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        if (SUCCEEDED(hr) && ppSwapChain != nullptr && *ppSwapChain != nullptr) {
+            TryRegisterD3D12SwapChainQueue(*ppSwapChain, pDevice);
+        }
+        return hr;
+    };
+
+    if (t_in_create_swapchain || pDevice == nullptr || pDesc == nullptr || ppSwapChain == nullptr) {
+        return call_and_register(pDesc);
     }
 
     ScopedCreateGuard guard;
 
     const HookConfigSnapshot cfg = hook_runtime::ReadConfigSnapshot();
     if (!cfg.applies_to_this_process || !IsDirectX11Device(pDevice)) {
-        return g_orig_create_swapchain_for_hwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        return call_and_register(pDesc);
     }
 
     bool is_srgb = false;
@@ -602,7 +507,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
 
     const policy::SwapChainUpgradeDecision decision = policy::EvaluateSwapChainUpgrade(req);
     if (!decision.should_upgrade) {
-        return g_orig_create_swapchain_for_hwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+        return call_and_register(pDesc);
     }
 
     DXGI_SWAP_CHAIN_DESC1 upgraded_desc = *pDesc;
@@ -612,16 +517,14 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
     upgraded_desc.BufferCount = decision.target_buffer_count;
     upgraded_desc.Flags |= decision.injected_flags_mask;
 
-    HRESULT hr = g_orig_create_swapchain_for_hwnd(
-        self, pDevice, hWnd, &upgraded_desc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    HRESULT hr = call_and_register(&upgraded_desc);
     if (SUCCEEDED(hr) && *ppSwapChain != nullptr) {
         TrackSwapChain(*ppSwapChain, decision, upgraded_desc.Flags);
         return hr;
     }
 
     // Retry unmodified descriptor on fallback.
-    return g_orig_create_swapchain_for_hwnd(
-        self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    return call_and_register(pDesc);
 }
 
 struct DxgiVtableAddresses {
@@ -873,18 +776,43 @@ bool Initialize() {
     return true;
 }
 
+ScopedInternalDx12ExecuteGuard::ScopedInternalDx12ExecuteGuard() {
+    if (!t_in_internal_dx12_execute) {
+        t_in_internal_dx12_execute = true;
+        active_ = true;
+    }
+}
+
+ScopedInternalDx12ExecuteGuard::~ScopedInternalDx12ExecuteGuard() {
+    if (active_) {
+        t_in_internal_dx12_execute = false;
+    }
+}
+
+ID3D12CommandQueue* ResolveD3D12CommandQueue(IDXGISwapChain* swap_chain, ID3D12Device* device) {
+    return reinterpret_cast<ID3D12CommandQueue*>(
+        GlobalDx12QueueRegistry().ResolveQueue(
+            reinterpret_cast<uintptr_t>(swap_chain),
+            reinterpret_cast<uintptr_t>(device),
+            GetCurrentThreadId()));
+}
+
 void Shutdown() {
     if (!g_initialized.exchange(false)) {
         return;
     }
 
-    std::lock_guard<std::mutex> lock(g_track_mutex);
-    for (auto& [swap_chain, info] : g_tracked_swapchains) {
-        if (info.waitable_handle != nullptr) {
-            CloseHandle(info.waitable_handle);
+    {
+        std::lock_guard<std::mutex> lock(g_track_mutex);
+        for (auto& [swap_chain, info] : g_tracked_swapchains) {
+            if (info.waitable_handle != nullptr) {
+                CloseHandle(info.waitable_handle);
+            }
         }
+        g_tracked_swapchains.clear();
     }
-    g_tracked_swapchains.clear();
+
+    GlobalDx12QueueRegistry().Clear();
 }
 
 } // namespace consolemode::dxgi_hook

@@ -34,18 +34,8 @@ enum FeatureFlags : uint32_t {
     FlagForceFlipModel = 1u << 0,
     FlagAllowTearing = 1u << 1,
     FlagEnableOverlay = 1u << 2,
-    FlagFrameGenX2 = 1u << 3,
-    FlagFrameGenX3 = 1u << 4,
     FlagOverlayStartHidden = 1u << 5,
     FlagOverlayGraphMode = 1u << 6,
-    FlagSpatialSharpen = 1u << 7,
-};
-
-enum PostProcessStateFlags : uint32_t {
-    PostProcessNone = 0,
-    PostProcessFg2xActive = 1u << 0,
-    PostProcessCasActive = 1u << 1,
-    PostProcessUnsupported = 1u << 2,
 };
 
 #pragma pack(push, 8)
@@ -77,15 +67,8 @@ struct IpcBlock {
     uint32_t overlay_hud_mode;
     uint32_t overlay_visible;
 
-    // Milestone 3B: Spatial sharpening & 2x Frame Generation telemetry (bytes 96..115)
-    uint32_t sharpness_percent;
-    uint32_t presented_fps_x100;
-    uint32_t generated_frame_count;
-    uint32_t post_process_state_flags;
-    uint32_t overlay_feature_flags;
-
     // Reserved for future milestones
-    uint8_t reserved[140];
+    uint8_t reserved[160];
 };
 #pragma pack(pop)
 
@@ -104,10 +87,5 @@ static_assert(offsetof(IpcBlock, overlay_target_fps_den) == 80);
 static_assert(offsetof(IpcBlock, overlay_pacing_mode) == 84);
 static_assert(offsetof(IpcBlock, overlay_hud_mode) == 88);
 static_assert(offsetof(IpcBlock, overlay_visible) == 92);
-static_assert(offsetof(IpcBlock, sharpness_percent) == 96);
-static_assert(offsetof(IpcBlock, presented_fps_x100) == 100);
-static_assert(offsetof(IpcBlock, generated_frame_count) == 104);
-static_assert(offsetof(IpcBlock, post_process_state_flags) == 108);
-static_assert(offsetof(IpcBlock, overlay_feature_flags) == 112);
 
 } // namespace consolemode::ipc

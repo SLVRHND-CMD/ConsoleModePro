@@ -21,7 +21,9 @@ public partial class MainWindow : Window
     {
         public required GameProfile Profile { get; init; }
         public string DisplayName => Profile.DisplayName;
-        public string ExeName => Profile.ExeName;
+        public string Subtitle => string.IsNullOrWhiteSpace(Profile.SteamAppId)
+            ? Profile.ExeName
+            : $"{Profile.ExeName} • Steam";
         public string ModeLabel => Profile.TargetFpsMode switch
         {
             TargetFpsMode.Performance60 => "60 FPS",
@@ -63,6 +65,7 @@ public partial class MainWindow : Window
     private readonly IGameLauncher _gameLauncher;
     private readonly IUpscalerManager _upscalerManager;
     private readonly IUpscalerDownloader _upscalerDownloader;
+    private readonly IGameLibraryScanner? _gameLibraryScanner;
     private readonly PrerequisiteChecker _preflight;
     private readonly ObservableCollection<PreflightItemViewModel> _preflightItems = [];
     private readonly ObservableCollection<ActivityItemViewModel> _activityItems = [];
@@ -89,7 +92,8 @@ public partial class MainWindow : Window
         IGameLauncher gameLauncher,
         IUpscalerManager upscalerManager,
         IUpscalerDownloader upscalerDownloader,
-        Action openLogsAction)
+        Action openLogsAction,
+        IGameLibraryScanner? gameLibraryScanner = null)
     {
         InitializeComponent();
 
@@ -105,6 +109,7 @@ public partial class MainWindow : Window
         _gameLauncher = gameLauncher;
         _upscalerManager = upscalerManager;
         _upscalerDownloader = upscalerDownloader;
+        _gameLibraryScanner = gameLibraryScanner;
         _preflight = new PrerequisiteChecker(_nativeEngine, _displayService, _vrrProvider, _gameLauncher);
 
         _config = _configStore.LoadConfig();
@@ -252,11 +257,23 @@ public partial class MainWindow : Window
             _ => $"{report.FailureCount} item(s) need attention before launching."
         };
 
+        if (report.FailureCount > 0)
+        {
+            PreflightExpander.IsExpanded = true;
+        }
+
         SetGamePathButton.IsEnabled = profile is not null;
+        if (!_launchInProgress)
+        {
+            LaunchGameButton.Content = GameLauncher.IsValidSteamAppId(profile?.SteamAppId)
+                ? "▶ Launch via Steam"
+                : "▶ Launch Game";
+        }
+
         LaunchGameButton.IsEnabled = _launchInProgress || (
             profile is not null &&
             profile.TargetFpsMode != TargetFpsMode.Off &&
-            !string.IsNullOrWhiteSpace(profile.ExePath) &&
+            (!string.IsNullOrWhiteSpace(profile.ExePath) || GameLauncher.IsValidSteamAppId(profile.SteamAppId)) &&
             report.IsReady &&
             _orchestrator.State == SessionState.Idle);
     }
@@ -308,8 +325,8 @@ public partial class MainWindow : Window
         profile.ExePath = dialog.FileName;
         _configStore.SaveConfig(_config);
         _logger.Info("PreFlight", $"Game path for {profile.DisplayName} set to '{profile.ExePath}'.");
+        LoadSelectedProfileIntoEditor();
         RefreshPreflight();
-        RefreshUpscalerInspection();
     }
 
     private async void LaunchGameButton_Click(object sender, RoutedEventArgs e)
@@ -354,7 +371,9 @@ public partial class MainWindow : Window
             _launchCts?.Dispose();
             _launchCts = null;
             _launchInProgress = false;
-            LaunchGameButton.Content = "▶ Launch Game";
+            LaunchGameButton.Content = GameLauncher.IsValidSteamAppId(SelectedProfile?.SteamAppId)
+                ? "▶ Launch via Steam"
+                : "▶ Launch Game";
             if (!Dispatcher.HasShutdownStarted && IsLoaded)
             {
                 RefreshEngineStatus();
@@ -387,8 +406,8 @@ public partial class MainWindow : Window
         DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
         MonitorSummaryText.Text = $"Monitor: {caps.Width}×{caps.Height} at {caps.CurrentRefreshRateHz}Hz";
         string fpsSummary = caps.Supports40Fps
-            ? $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 40 / 30 / Custom FPS ready"
-            : $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 30 / Custom FPS ready (120Hz+ needed for 40 FPS)";
+            ? $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 40 / 30 / Custom ready"
+            : $"Up to {caps.MaxRefreshRateHz}Hz • 60 / 30 / Custom ready (120Hz+ for 40 FPS)";
         string vrrSummary = _vrrProvider.IsSupported
             ? $"{_vrrProvider.ProviderSummary}: {(_vrrProvider.IsVrrEnabled() ? "On" : "Off")}"
             : _vrrProvider.ProviderSummary;
@@ -414,23 +433,22 @@ public partial class MainWindow : Window
             : (Brush)FindResource("AccentBrush");
 
         string featureLabel = string.Empty;
-        if (status.IsReceivingTelemetry &&
-            (status.ActiveFlags != NativeFeatureFlags.None || status.PostProcessState != NativePostProcessStateFlags.None))
+        if (status.IsReceivingTelemetry)
         {
             List<string> active = [];
-            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel)) active.Add("Smooth Flip");
+            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.ForceFlipModel))
+            {
+                active.Add("Flip Model");
+            }
+            else if (_orchestrator.ActiveProfile is { ForceFlipModel: true } &&
+                     status.DetectedApi == NativeGraphicsApi.DirectX11)
+            {
+                active.Add("Late attach (game swapchain kept)");
+            }
+
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.AllowTearing)) active.Add("Low-Lag VRR");
             if (status.ActiveFlags.HasFlag(NativeFeatureFlags.EnableOverlay)) active.Add("Overlay");
-            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.FrameGenX2) ||
-                status.PostProcessState.HasFlag(NativePostProcessStateFlags.FrameGen2xActive))
-            {
-                active.Add("2× Smooth");
-            }
-            if (status.ActiveFlags.HasFlag(NativeFeatureFlags.SpatialSharpen) ||
-                status.PostProcessState.HasFlag(NativePostProcessStateFlags.CasActive))
-            {
-                active.Add("CAS");
-            }
+
             if (active.Count > 0)
             {
                 featureLabel = $" • {string.Join(" + ", active)}";
@@ -454,19 +472,9 @@ public partial class MainWindow : Window
             ? $"Connected ({status.DetectedApi}){featureLabel}"
             : "Ready — waiting for a game to start";
 
-        if (!status.IsReceivingTelemetry)
-        {
-            EngineTelemetryText.Text = "Live FPS: Idle";
-        }
-        else if (status.PostProcessState.HasFlag(NativePostProcessStateFlags.FrameGen2xActive) &&
-                 status.PresentedFps > status.LiveFps + 1.0)
-        {
-            EngineTelemetryText.Text = $"Live FPS: {status.LiveFps:0.0} → {status.PresentedFps:0.0} (2×)";
-        }
-        else
-        {
-            EngineTelemetryText.Text = $"Live FPS: {status.LiveFps:0.0} ({status.LastFrameTimeMs:0.00} ms)";
-        }
+        EngineTelemetryText.Text = status.IsReceivingTelemetry
+            ? $"Live FPS: {status.LiveFps:0.0} ({status.LastFrameTimeMs:0.00} ms)"
+            : "Live FPS: Idle";
     }
 
     private void LoadGlobalSettingsUi()
@@ -475,6 +483,7 @@ public partial class MainWindow : Window
         StartWithWindowsCheck.IsChecked = _startupService.IsStartWithWindowsEnabled();
         RestoreRefreshCheck.IsChecked = _config.Global.RestoreRefreshRateOnExit;
         GlobalOverlayEnableCheck.IsChecked = _config.Global.EnableInGameOverlay;
+        ShowAmdUpscalerToolsCheck.IsChecked = _config.Global.ShowAmdUpscalerTools;
         Fsr4GpuTierCombo.SelectedIndex = Math.Clamp((int)_config.Global.PreferredFsr4GpuTier, 0, 3);
         _suppressUiEvents = false;
         LoadLibraryStatusUi();
@@ -507,10 +516,13 @@ public partial class MainWindow : Window
         _suppressUiEvents = true;
         GameProfile? profile = SelectedProfile;
         RemoveGameButton.IsEnabled = profile is not null;
+        EmptyStateCard.Visibility = profile is null ? Visibility.Visible : Visibility.Collapsed;
+        ProfileWorkspacePanel.Visibility = profile is null ? Visibility.Collapsed : Visibility.Visible;
 
         if (profile is null)
         {
             _suppressUiEvents = false;
+            UpdateUpscalerCardVisibility(null);
             RefreshUpscalerInspection();
             return;
         }
@@ -535,12 +547,12 @@ public partial class MainWindow : Window
         AllowTearingCheck.IsChecked = profile.AllowTearing;
         EnableOverlayCheck.IsChecked = profile.EnableOverlay;
         AutoApplyCheck.IsChecked = profile.AutoApply;
+        SteamAppIdTextBox.Text = profile.SteamAppId;
+        ProfileExePathText.Text = string.IsNullOrWhiteSpace(profile.ExePath)
+            ? "Executable path: Not set"
+            : $"Executable path: {profile.ExePath}";
+
         EnableOptiScalerCheck.IsChecked = profile.EnableOptiScaler;
-        EnableFrameGen2xCheck.IsChecked = profile.EnableFrameGen2x;
-        EnableSharpeningCheck.IsChecked = profile.EnableImageSharpening;
-        int sharpPct = Math.Clamp(profile.SharpeningStrengthPercent, 0, 100);
-        SharpeningSlider.Value = sharpPct;
-        SharpeningValueText.Text = $"{sharpPct}%";
         Fsr4OverrideCombo.SelectedIndex = Math.Clamp((int)profile.Fsr4OverrideVariant, 0, 5);
         CustomFsr4TextBox.Text = profile.CustomFsr4DllPath;
         CustomFsr4Panel.Visibility = profile.Fsr4OverrideVariant == Fsr4OverrideVariant.CustomFile
@@ -548,7 +560,26 @@ public partial class MainWindow : Window
             : Visibility.Collapsed;
 
         _suppressUiEvents = false;
+        UpdateUpscalerCardVisibility(profile);
         RefreshUpscalerInspection();
+    }
+
+    private void UpdateUpscalerCardVisibility(GameProfile? profile)
+    {
+        if (UpscalerExpander is null)
+        {
+            return;
+        }
+
+        GpuVrrVendor vendor = GpuVendorDetector.DetectPrimaryVendor(
+            _vrrProvider,
+            () => _upscalerManager.InspectGame(new GameProfile()).AmdDriverFsr4Detected);
+
+        bool show = vendor == GpuVrrVendor.Amd ||
+                    _config.Global.ShowAmdUpscalerTools ||
+                    (profile is not null && (profile.EnableOptiScaler || profile.Fsr4OverrideVariant != Fsr4OverrideVariant.None));
+
+        UpscalerExpander.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void ProfilesListBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -562,7 +593,7 @@ public partial class MainWindow : Window
 
     private void AddGameButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new AddGameDialog(_processWatcher, _nativeEngine) { Owner = this };
+        var dialog = new AddGameDialog(_processWatcher, _nativeEngine, _gameLibraryScanner) { Owner = this };
         if (dialog.ShowDialog() != true || string.IsNullOrWhiteSpace(dialog.SelectedExeName))
         {
             return;
@@ -580,6 +611,7 @@ public partial class MainWindow : Window
             ExeName = exe,
             DisplayName = string.IsNullOrWhiteSpace(dialog.SelectedDisplayName) ? exe : dialog.SelectedDisplayName,
             ExePath = dialog.SelectedExePath,
+            SteamAppId = dialog.SelectedSteamAppId,
             TargetFpsMode = TargetFpsMode.Balanced40,
             SyncStrategy = _config.Global.DefaultSyncStrategy
         });
@@ -606,21 +638,7 @@ public partial class MainWindow : Window
     private void ProfileOptionChanged(object sender, RoutedEventArgs e) => SaveEditorToSelectedProfile();
     private void PacingModeCombo_SelectionChanged(object sender, SelectionChangedEventArgs e) => SaveEditorToSelectedProfile();
     private void CustomFpsTextBox_LostFocus(object sender, RoutedEventArgs e) => SaveEditorToSelectedProfile();
-
-    private void SharpeningSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
-    {
-        if (SharpeningValueText is null)
-        {
-            return;
-        }
-
-        int pct = Math.Clamp((int)Math.Round(e.NewValue), 0, 100);
-        SharpeningValueText.Text = $"{pct}%";
-        if (!_suppressUiEvents)
-        {
-            SaveEditorToSelectedProfile();
-        }
-    }
+    private void SteamAppIdTextBox_LostFocus(object sender, RoutedEventArgs e) => SaveEditorToSelectedProfile();
 
     private void SaveEditorToSelectedProfile()
     {
@@ -668,9 +686,7 @@ public partial class MainWindow : Window
         profile.AllowTearing = AllowTearingCheck.IsChecked == true;
         profile.EnableOverlay = EnableOverlayCheck.IsChecked == true;
         profile.AutoApply = AutoApplyCheck.IsChecked == true;
-        profile.EnableFrameGen2x = EnableFrameGen2xCheck.IsChecked == true;
-        profile.EnableImageSharpening = EnableSharpeningCheck.IsChecked == true;
-        profile.SharpeningStrengthPercent = Math.Clamp((int)Math.Round(SharpeningSlider.Value), 0, 100);
+        profile.SteamAppId = SteamAppIdTextBox.Text?.Trim() ?? string.Empty;
         profile.EnableOptiScaler = EnableOptiScalerCheck.IsChecked == true;
         if (Fsr4OverrideCombo.SelectedIndex >= 0)
         {
@@ -697,8 +713,10 @@ public partial class MainWindow : Window
         _startupService.SetStartWithWindows(StartWithWindowsCheck.IsChecked == true);
         _config.Global.RestoreRefreshRateOnExit = RestoreRefreshCheck.IsChecked == true;
         _config.Global.EnableInGameOverlay = GlobalOverlayEnableCheck.IsChecked == true;
+        _config.Global.ShowAmdUpscalerTools = ShowAmdUpscalerToolsCheck.IsChecked == true;
         _configStore.SaveConfig(_config);
         _orchestrator.RefreshActiveGlobalSettings();
+        UpdateUpscalerCardVisibility(SelectedProfile);
     }
 
     private void ActivateToggleButton_Click(object sender, RoutedEventArgs e)

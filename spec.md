@@ -24,9 +24,10 @@ Built on the clean dark-mode UX and crash-safe display orchestration of **[Conso
 - Direct GPU driver integration (**NVAPI**, **AMD ADLX**, **Intel IGCL**) implementing `IVrrProvider` for automatic per-game G-Sync/FreeSync and HDR control.
 - Expand graphics API support to **Vulkan** (`vkQueuePresentKHR`) and **OpenGL** (`wglSwapBuffers`).
 
-### Milestone 3 — Built-In Frame Generation & Spatial Scaling
-- Direct swapchain backbuffer **2× / 3× / Adaptive Frame Generation** compute pipeline inside `ConsoleModePro.Hook` (eliminating external screen-capture overhead).
-- Built-in spatial upscaling & sharpening (CAS / FSR1 / NIS).
+### Milestone 3 — Steam Library Auto-Discovery, Console UX & Upscaler Ecosystem
+- Auto-discover installed Steam games (`libraryfolders.vdf` + `appmanifest_*.acf` + Unreal `-Win64-Shipping.exe` resolution + anti-cheat warnings) and launch via `steam://rungameid/<AppId>`.
+- Console-first WPF workspace with collapsible **Ready Check** pill, **Advanced Settings** drawer, nested **Recent Activity**, and GPU-aware **AMD FSR 4 / OptiScaler** management.
+- Fast 350ms Toolhelp process detection with immediate launch attachment and automatic display/VRR restoration on exit.
 
 ### Milestone 4 — Console-Grade Dynamic Automation
 - ETW (Event Tracing for Windows) zero-delay process interception before first swapchain creation.

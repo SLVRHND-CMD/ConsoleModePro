@@ -37,7 +37,7 @@ public sealed class ProcessWatcher : IProcessWatcher
 
     public ProcessWatcher(IAppLogger? logger = null)
         : this(
-            TimeSpan.FromSeconds(2),
+            TimeSpan.FromMilliseconds(350),
             TimeSpan.FromSeconds(3),
             GetRunningProcessExeNames,
             () => DateTimeOffset.UtcNow,
@@ -345,6 +345,11 @@ public sealed class ProcessWatcher : IProcessWatcher
 
     private static IReadOnlyCollection<string> GetRunningProcessExeNames()
     {
+        if (OperatingSystem.IsWindows() && TryGetProcessNamesViaToolhelp(out HashSet<string> fastNames))
+        {
+            return fastNames;
+        }
+
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Process proc in Process.GetProcesses())
         {
@@ -367,6 +372,80 @@ public sealed class ProcessWatcher : IProcessWatcher
 
         return names;
     }
+
+    private static bool TryGetProcessNamesViaToolhelp(out HashSet<string> names)
+    {
+        names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        nint snapshot = CreateToolhelp32Snapshot(Th32csSnapProcess, 0u);
+        if (snapshot == 0 || snapshot == -1)
+        {
+            return false;
+        }
+
+        try
+        {
+            var entry = new ProcessEntry32W
+            {
+                dwSize = (uint)Marshal.SizeOf<ProcessEntry32W>()
+            };
+
+            if (!Process32FirstW(snapshot, ref entry))
+            {
+                return false;
+            }
+
+            do
+            {
+                if (!string.IsNullOrWhiteSpace(entry.szExeFile))
+                {
+                    string exe = entry.szExeFile.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                        ? entry.szExeFile
+                        : $"{entry.szExeFile}.exe";
+                    names.Add(exe);
+                }
+            }
+            while (Process32NextW(snapshot, ref entry));
+
+            return names.Count > 0;
+        }
+        finally
+        {
+            CloseHandle(snapshot);
+        }
+    }
+
+    private const uint Th32csSnapProcess = 0x00000002u;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry32W
+    {
+        public uint dwSize;
+        public uint cntUsage;
+        public uint th32ProcessID;
+        public nint th32DefaultHeapID;
+        public uint th32ModuleID;
+        public uint cntThreads;
+        public uint th32ParentProcessID;
+        public int pcPriClassBase;
+        public uint dwFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+        public string szExeFile;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint CreateToolhelp32Snapshot(uint dwFlags, uint th32ProcessID);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32FirstW(nint hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool Process32NextW(nint hSnapshot, ref ProcessEntry32W lppe);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 
     private delegate bool EnumWindowsProc(IntPtr hwnd, IntPtr lParam);
 

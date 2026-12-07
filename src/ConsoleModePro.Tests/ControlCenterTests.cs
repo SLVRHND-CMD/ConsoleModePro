@@ -40,12 +40,12 @@ public sealed class ControlCenterTests
         public bool IsProtectedExecutable(string? exeName) => NativeEngineService.CheckProtectedExecutable(exeName);
         public NativeEngineStatus GetStatus() =>
             new(HookPresent, "hook.dll", Ipc, Telemetry ? 4321u : 0u, Api, 40, 25, Telemetry);
-        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50)
+        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
         {
             AttachCalls.Add(exeName);
             return new NativeAttachResult(true, 4321, "Attached");
         }
-        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50) => true;
+        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags) => true;
         public void ClearActiveConfig() { }
         public void Dispose() { }
     }
@@ -225,9 +225,90 @@ public sealed class ControlCenterTests
     }
 
     [Fact]
-    public void GameProfile_Clone_PreservesExePath()
+    public void GameProfile_Clone_PreservesExePathAndSteamAppId_AndDefaultsForceFlipModelOff()
     {
-        Assert.Equal(@"C:\Games\ELDEN RING\eldenring.exe", Profile().Clone().ExePath);
+        GameProfile profile = Profile();
+        profile.SteamAppId = "1245620";
+
+        GameProfile cloned = profile.Clone();
+        Assert.Equal(@"C:\Games\ELDEN RING\eldenring.exe", cloned.ExePath);
+        Assert.Equal("1245620", cloned.SteamAppId);
+        Assert.False(cloned.ForceFlipModel);
+    }
+
+    [Fact]
+    public void GameLauncher_ValidateLaunchPath_SupportsSteamAppId_AndEnforcesProtectedBlocklist()
+    {
+        GameProfile steamWithExe = new()
+        {
+            ExeName = "eldenring.exe",
+            ExePath = @"C:\Steam\eldenring.exe",
+            SteamAppId = "1245620"
+        };
+        (bool okWithExe, string msgWithExe) = GameLauncher.ValidateLaunchPath(steamWithExe, _ => true);
+        Assert.True(okWithExe);
+        Assert.Contains("Steam (App 1245620)", msgWithExe);
+
+        GameProfile steamOnly = new()
+        {
+            ExeName = "eldenring.exe",
+            ExePath = string.Empty,
+            SteamAppId = "1245620"
+        };
+        (bool okSteamOnly, string msgSteamOnly) = GameLauncher.ValidateLaunchPath(steamOnly, _ => false);
+        Assert.True(okSteamOnly);
+        Assert.Contains("Steam (App 1245620)", msgSteamOnly);
+
+        GameProfile badSteamId = new()
+        {
+            ExeName = "eldenring.exe",
+            ExePath = string.Empty,
+            SteamAppId = "abc123"
+        };
+        Assert.False(GameLauncher.ValidateLaunchPath(badSteamId, _ => true).IsValid);
+
+        GameProfile protectedSteam = new()
+        {
+            ExeName = "explorer.exe",
+            ExePath = string.Empty,
+            SteamAppId = "1245620"
+        };
+        Assert.False(GameLauncher.ValidateLaunchPath(protectedSteam, _ => true).IsValid);
+    }
+
+    [Fact]
+    public void Preflight_SteamAppIdWithoutExePath_PassesGameLocation()
+    {
+        var checker = new PrerequisiteChecker(new FakeEngine(), new FakeDisplay(), new FakeVrr(), new FakeLauncher(),
+            fileExists: _ => true, isElevated: () => true, driversDllPath: "drivers.dll");
+        GameProfile profile = Profile(path: "");
+        profile.SteamAppId = "1245620";
+
+        PrerequisiteReport report = checker.Run(profile);
+
+        Assert.True(report.IsReady);
+        Assert.Equal(PrerequisiteStatus.Pass, Find(report, "Game Location").Status);
+        Assert.Contains("Steam (App 1245620)", Find(report, "Game Location").Detail);
+    }
+
+    [Theory]
+    [InlineData("AMD Radeon RX 6600", GpuVrrVendor.Amd)]
+    [InlineData("ATI Technologies Inc.", GpuVrrVendor.Amd)]
+    [InlineData("NVIDIA GeForce RTX 4070", GpuVrrVendor.Nvidia)]
+    [InlineData("Intel(R) Arc(TM) A770 Graphics", GpuVrrVendor.Intel)]
+    [InlineData("Microsoft Basic Display Adapter", GpuVrrVendor.None)]
+    [InlineData("", GpuVrrVendor.None)]
+    public void GpuVendorDetector_ClassifyDeviceString_IdentifiesVendors(string deviceString, GpuVrrVendor expected)
+    {
+        Assert.Equal(expected, GpuVendorDetector.ClassifyDeviceString(deviceString));
+    }
+
+    [Fact]
+    public void AddGameDialog_ResolveSteamAppId_OnlyKeepsMatchingExe()
+    {
+        Assert.Equal("1245620", AddGameDialog.ResolveSteamAppIdForName("1245620", @"C:\Steam\eldenring.exe", "ELDENRING.exe"));
+        Assert.Equal(string.Empty, AddGameDialog.ResolveSteamAppIdForName("1245620", @"C:\Steam\eldenring.exe", "other.exe"));
+        Assert.Equal(string.Empty, AddGameDialog.ResolveSteamAppIdForName("1245620", string.Empty, "eldenring.exe"));
     }
 
     // ---------------- Launch & Inject ----------------

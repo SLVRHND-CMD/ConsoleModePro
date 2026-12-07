@@ -168,8 +168,7 @@ public sealed class SessionOrchestrator : IDisposable
                 exeName,
                 rationalFps,
                 profile.PacingMode,
-                flags,
-                (uint)Math.Clamp(profile.SharpeningStrengthPercent, 0, 100));
+                flags);
 
             if (!attachResult.Succeeded)
             {
@@ -247,9 +246,9 @@ public sealed class SessionOrchestrator : IDisposable
             return false;
         }
 
-        TimeSpan poll = pollInterval ?? TimeSpan.FromMilliseconds(250);
-        // Give the auto-apply watcher a moment to attach first so we don't double-activate.
-        TimeSpan grace = profile.AutoApply ? (autoApplyGrace ?? TimeSpan.FromSeconds(1.5)) : TimeSpan.Zero;
+        TimeSpan poll = pollInterval ?? TimeSpan.FromMilliseconds(75);
+        // Attach immediately on launch unless a test/caller supplies a custom grace window.
+        TimeSpan grace = autoApplyGrace ?? TimeSpan.Zero;
         DateTime deadline = DateTime.UtcNow + timeout;
         DateTime? firstSeenUtc = null;
 
@@ -283,7 +282,7 @@ public sealed class SessionOrchestrator : IDisposable
                         }
 
                         _logger.Info("Launcher", $"{exeName} detected — injecting native hook.");
-                        return ActivateProfile(profile, isManual: true);
+                        return ActivateProfile(profile, isManual: !profile.AutoApply);
                     }
                 }
             }
@@ -381,8 +380,7 @@ public sealed class SessionOrchestrator : IDisposable
             if (!_nativeEngine.UpdateActiveConfig(
                     rationalFps,
                     updatedProfile.PacingMode,
-                    flags,
-                    (uint)Math.Clamp(updatedProfile.SharpeningStrengthPercent, 0, 100)))
+                    flags))
             {
                 return false;
             }
@@ -436,8 +434,6 @@ public sealed class SessionOrchestrator : IDisposable
 
             _lastProcessedOverlaySeq = over.CommandSequence;
             _activeProfile.PacingMode = over.PacingMode;
-            _activeProfile.EnableFrameGen2x = over.OverlayFeatureFlags.HasFlag(NativeFeatureFlags.FrameGenX2);
-            _activeProfile.EnableImageSharpening = over.OverlayFeatureFlags.HasFlag(NativeFeatureFlags.SpatialSharpen);
 
             string fpsLabel;
             if (over.TargetFps.IsUncapped)
@@ -498,8 +494,7 @@ public sealed class SessionOrchestrator : IDisposable
             return _nativeEngine.UpdateActiveConfig(
                 rationalFps,
                 _activeProfile.PacingMode,
-                flags,
-                (uint)Math.Clamp(_activeProfile.SharpeningStrengthPercent, 0, 100));
+                flags);
         }
     }
 
@@ -514,16 +509,6 @@ public sealed class SessionOrchestrator : IDisposable
         if (profile.AllowTearing)
         {
             flags |= NativeFeatureFlags.AllowTearing;
-        }
-
-        if (profile.EnableFrameGen2x)
-        {
-            flags |= NativeFeatureFlags.FrameGenX2;
-        }
-
-        if (profile.EnableImageSharpening && profile.SharpeningStrengthPercent > 0)
-        {
-            flags |= NativeFeatureFlags.SpatialSharpen;
         }
 
         if (global.EnableInGameOverlay && profile.EnableOverlay)

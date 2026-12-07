@@ -1,4 +1,5 @@
 #include "overlay_renderer.h"
+#include "dxgi_hook.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -107,10 +108,6 @@ struct Dx12FrameContext {
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
     UINT64 fence_value = 0;
 };
-
-// Dedicated leaf mutex for DX12 queue registry (never nested with g_overlay_mutex in reverse).
-std::mutex g_dx12_queue_mutex;
-std::unordered_map<ID3D12Device*, ID3D12CommandQueue*> g_dx12_queues;
 
 std::mutex g_overlay_mutex;
 std::mutex g_imgui_ctx_mutex;
@@ -731,15 +728,7 @@ bool EnsureDx12Ready(IDXGISwapChain* swap_chain) {
         return false;
     }
 
-    ID3D12CommandQueue* queue = nullptr;
-    {
-        std::lock_guard<std::mutex> q_lock(g_dx12_queue_mutex);
-        auto it = g_dx12_queues.find(dev);
-        if (it != g_dx12_queues.end()) {
-            queue = it->second;
-        }
-    }
-
+    ID3D12CommandQueue* queue = dxgi_hook::ResolveD3D12CommandQueue(swap_chain, dev);
     if (queue == nullptr) {
         dev->Release();
         return false;
@@ -841,6 +830,7 @@ bool EnsureDx12Ready(IDXGISwapChain* swap_chain) {
                     static_cast<SrvHeapAllocator*>(info->UserData)->Free(cpu, gpu);
                 };
 
+                dxgi_hook::ScopedInternalDx12ExecuteGuard exec_guard;
                 if (ImGui_ImplDX12_Init(&init_info)) {
                     g_imgui_ctx_ready = true;
                     init_ok = true;
@@ -853,7 +843,10 @@ bool EnsureDx12Ready(IDXGISwapChain* swap_chain) {
         }
     } else {
         dev->Release();
-        g_dx12_active_queue = queue;
+        if (g_dx12_active_queue != queue) {
+            WaitForDx12Fence(g_dx12_fence_last_value);
+            g_dx12_active_queue = queue;
+        }
     }
 
     if (g_dx12_rtv_heap == nullptr) {
@@ -967,17 +960,7 @@ void DrawOverlayUi(
             ImGuiWindowFlags_NoInputs;
 
         if (ImGui::Begin("##ConsoleModeHud", nullptr, kHudFlags)) {
-            const bool fg2x_active = (telemetry.post_process_state_flags & ipc::PostProcessFg2xActive) != 0u &&
-                                     telemetry.presented_fps_x100 > 0u;
-            const float presented_fps = static_cast<float>(telemetry.presented_fps_x100) / 100.0f;
-
-            if (fg2x_active) {
-                ImGui::Text("ConsoleMode Pro | %s | %.1f -> %.1f FPS (2x) | %.2f ms",
-                    ApiDisplayName(api),
-                    live_fps,
-                    presented_fps,
-                    live_ms);
-            } else if (state.TargetFpsNum() > 0) {
+            if (state.TargetFpsNum() > 0) {
                 const double target_eff = static_cast<double>(state.TargetFpsNum()) /
                                           static_cast<double>(state.TargetFpsDen());
                 ImGui::Text("ConsoleMode Pro | %s | %.1f FPS (Cap %.1f) | %.2f ms",
@@ -1077,32 +1060,6 @@ void DrawOverlayUi(
             DrawPacingButton("Low-Latency", ipc::PacingMode::WaitableSwapChain, state, out_config_changed);
             ImGui::SameLine();
             DrawPacingButton("Max Smooth", ipc::PacingMode::BusyWait, state, out_config_changed);
-
-            ImGui::Separator();
-            ImGui::TextUnformatted("Built-In Boost (DX11 / DX12)");
-            const bool fg_on = state.FrameGen2xEnabled();
-            if (fg_on) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.73f, 0.51f, 0.90f));
-            }
-            if (ImGui::Button(fg_on ? "2x Smooth Frames: ON" : "2x Smooth Frames: OFF")) {
-                state.ToggleFrameGen2x();
-                out_config_changed = true;
-            }
-            if (fg_on) {
-                ImGui::PopStyleColor();
-            }
-            ImGui::SameLine();
-            const bool cas_on = state.SpatialSharpenEnabled();
-            if (cas_on) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.23f, 0.51f, 0.96f, 1.00f));
-            }
-            if (ImGui::Button(cas_on ? "Sharpening: ON" : "Sharpening: OFF")) {
-                state.ToggleSpatialSharpen();
-                out_config_changed = true;
-            }
-            if (cas_on) {
-                ImGui::PopStyleColor();
-            }
 
             ImGui::Separator();
             ImGui::TextUnformatted("Performance Bar");
@@ -1423,14 +1380,6 @@ bool EnsureVulkanReady(const VulkanOverlayFrameContext& ctx) {
 
 } // namespace
 
-void RegisterD3D12CommandQueue(ID3D12Device* device, ID3D12CommandQueue* queue) {
-    if (device == nullptr || queue == nullptr) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_dx12_queue_mutex);
-    g_dx12_queues[device] = queue;
-}
-
 void OnBeforeResizeBuffers(IDXGISwapChain*) {
     std::lock_guard<std::mutex> lock(g_overlay_mutex);
     if (g_backend == BackendKind::Dx11) {
@@ -1446,8 +1395,7 @@ void RenderFrame(
     const PacerTelemetry& telemetry,
     uint32_t active_flags,
     OverlayState& state,
-    bool& out_config_changed,
-    bool poll_input) {
+    bool& out_config_changed) {
     out_config_changed = false;
     if (swap_chain == nullptr || !state.IsOverlayEnabled()) {
         g_menu_open_atomic.store(false, std::memory_order_relaxed);
@@ -1455,15 +1403,8 @@ void RenderFrame(
     }
 
     bool menu_open = false;
-    if (poll_input) {
-        if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
-            return;
-        }
-    } else {
-        menu_open = state.IsMenuOpen();
-        if (!menu_open && state.HudMode() == ipc::OverlayHudMode::Hidden) {
-            return;
-        }
+    if (!PollOverlayInputAndCheckVisibility(state, menu_open)) {
+        return;
     }
 
     std::lock_guard<std::mutex> lock(g_overlay_mutex);
@@ -1487,6 +1428,7 @@ void RenderFrame(
         if (g_backend == BackendKind::Dx11) {
             ImGui_ImplDX11_NewFrame();
         } else {
+            dxgi_hook::ScopedInternalDx12ExecuteGuard exec_guard;
             ImGui_ImplDX12_NewFrame();
         }
         ImGui_ImplWin32_NewFrame();
@@ -1557,7 +1499,10 @@ void RenderFrame(
 
         if (SUCCEEDED(g_dx12_cmd_list->Close())) {
             ID3D12CommandList* cmd_lists[] = { g_dx12_cmd_list };
-            g_dx12_active_queue->ExecuteCommandLists(1, cmd_lists);
+            {
+                dxgi_hook::ScopedInternalDx12ExecuteGuard exec_guard;
+                g_dx12_active_queue->ExecuteCommandLists(1, cmd_lists);
+            }
             frame.fence_value = ++g_dx12_fence_last_value;
             g_dx12_active_queue->Signal(g_dx12_fence, frame.fence_value);
         }
@@ -1778,10 +1723,6 @@ void Shutdown() {
         CleanupBackendLocked();
         g_gl_failed_context = nullptr;
         g_vk_failed_swapchain = VK_NULL_HANDLE;
-    }
-    {
-        std::lock_guard<std::mutex> q_lock(g_dx12_queue_mutex);
-        g_dx12_queues.clear();
     }
     if (g_xinput_module != nullptr) {
         FreeLibrary(g_xinput_module);

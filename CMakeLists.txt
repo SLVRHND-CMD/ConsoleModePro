@@ -7,8 +7,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # Platform-independent frame pacing, swapchain policy, overlay state, arbiter, VRR controller & IPC protocol library
 add_library(consolemode_pacer STATIC
+    native/ConsoleModePro.Hook/src/dx12_queue_registry.cpp
     native/ConsoleModePro.Hook/src/frame_pacer.cpp
-    native/ConsoleModePro.Hook/src/frame_gen_policy.cpp
     native/ConsoleModePro.Hook/src/swapchain_policy.cpp
     native/ConsoleModePro.Hook/src/overlay_state.cpp
     native/ConsoleModePro.Hook/src/present_arbiter.cpp
@@ -97,7 +97,6 @@ if(WIN32)
         native/ConsoleModePro.Hook/src/opengl_hook.cpp
         native/ConsoleModePro.Hook/src/vulkan_hook.cpp
         native/ConsoleModePro.Hook/src/overlay_renderer.cpp
-        native/ConsoleModePro.Hook/src/swapchain_processor.cpp
     )
     set_target_properties(ConsoleModeProHook PROPERTIES
         OUTPUT_NAME "ConsoleModePro.Hook.x64"

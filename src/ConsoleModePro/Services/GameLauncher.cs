@@ -14,23 +14,48 @@ public sealed class GameLauncher : IGameLauncher
         _logger = logger ?? NullAppLogger.Instance;
     }
 
+    public static bool IsValidSteamAppId(string? appId) =>
+        !string.IsNullOrWhiteSpace(appId) && appId.Trim().All(char.IsAsciiDigit);
+
     /// <summary>
-    /// Validates a profile's executable path without touching the file system beyond an existence probe.
+    /// Validates a profile's executable path or Steam App ID without touching the file system beyond an existence probe.
     /// </summary>
     public static (bool IsValid, string Message) ValidateLaunchPath(
         GameProfile profile,
         Func<string, bool> fileExists)
     {
-        if (string.IsNullOrWhiteSpace(profile.ExePath))
-        {
-            return (false, "No game path set. Use 'Set Game Path…' to enable Launch & Inject.");
-        }
-
         string exeName = NativeEngineService.NormalizeExeName(profile.ExeName);
         if (NativeEngineService.CheckProtectedExecutable(exeName) ||
-            NativeEngineService.CheckProtectedExecutable(Path.GetFileName(profile.ExePath)))
+            (!string.IsNullOrWhiteSpace(profile.ExePath) &&
+             NativeEngineService.CheckProtectedExecutable(Path.GetFileName(profile.ExePath))))
         {
             return (false, $"'{exeName}' is protected and cannot be launched by ConsoleMode Pro.");
+        }
+
+        if (IsValidSteamAppId(profile.SteamAppId))
+        {
+            string appId = profile.SteamAppId.Trim();
+            if (!string.IsNullOrWhiteSpace(profile.ExePath))
+            {
+                if (!string.Equals(Path.GetFileName(profile.ExePath), exeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return (false, $"Game path '{Path.GetFileName(profile.ExePath)}' does not match profile executable '{exeName}'.");
+                }
+
+                if (!fileExists(profile.ExePath))
+                {
+                    return (false, $"Game executable not found at '{profile.ExePath}'.");
+                }
+
+                return (true, $"Game found — launches via Steam (App {appId}).");
+            }
+
+            return (true, $"Launches via Steam (App {appId}).");
+        }
+
+        if (string.IsNullOrWhiteSpace(profile.ExePath))
+        {
+            return (false, "No game path set. Use 'Locate Game…' or add via Steam to enable Launch Game.");
         }
 
         if (!string.Equals(Path.GetFileName(profile.ExePath), exeName, StringComparison.OrdinalIgnoreCase))
@@ -52,6 +77,28 @@ public sealed class GameLauncher : IGameLauncher
         if (!isValid)
         {
             return new GameLaunchResult(false, 0, message);
+        }
+
+        if (IsValidSteamAppId(profile.SteamAppId))
+        {
+            string appId = profile.SteamAppId.Trim();
+            string steamUri = $"steam://rungameid/{appId}";
+            try
+            {
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = steamUri,
+                    UseShellExecute = true
+                })?.Dispose();
+
+                _logger.Info("Launcher", $"Launching '{profile.DisplayName}' via '{steamUri}'.");
+                return new GameLaunchResult(true, 0, $"Launching {profile.DisplayName} via Steam...");
+            }
+            catch (Exception ex)
+            {
+                _logger.Error("Launcher", $"Failed to launch '{steamUri}'.", ex);
+                return new GameLaunchResult(false, 0, $"Failed to launch via Steam: {ex.Message}");
+            }
         }
 
         try

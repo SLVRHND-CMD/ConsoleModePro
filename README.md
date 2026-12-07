@@ -24,7 +24,7 @@
 | **Swapchain Upgrades** | DX11 Flip Model (`FLIP_DISCARD` + `ALLOW_TEARING` + waitable object) | None |
 | **In-Game Overlay** | Built-in Dear ImGui Quick Access menu + HUD across DX11, DX12, Vulkan & OpenGL (`Alt+Insert` menu, `Alt+O` bar toggle, global off switch) | External RTSS OSD |
 | **Hardware VRR** | Direct NVIDIA NVAPI & AMD ADLX G-Sync / FreeSync control | Manual / OS default |
-| **Control Center & Launch** | Ready Check monitor, per-game profiles, one-click **Launch Game**, Recent Activity console | Profile selector + tray app |
+| **Control Center & Launch** | Auto-detected Steam library picker (`steam://rungameid/`), collapsible Ready Check & Advanced drawer, per-game profiles | Profile selector + tray app |
 | **Custom FPS Targets** | 60 / 40 / 30 / **Custom FPS** + exact NTSC rational pacing | 60 / 40 / 30 / LSFG 3x |
 | **Anti-Cheat / Multiplayer** | **Single-player / offline focused** (uses DLL injection) | **Anti-cheat safe** (zero injection) |
 
@@ -32,13 +32,12 @@
 
 ## Implemented Capabilities
 
-- **Desktop Control Center (`ConsoleModePro.exe`):** Manages per-game FPS/sync profiles, runs live **Ready Check** diagnostics (frame pacer DLL, live connection, Administrator permissions, display Hz capability, GPU VRR status, game location & process status), launches and connects via one-click **Launch Game** or attaches automatically on launch, and streams real-time FPS/frametime/API telemetry alongside a **Recent Activity** console.
-- **M1 / M1.5 — Native C++20 DX11 & DX12 Hook (`ConsoleModePro.Hook.x64.dll`):** Hooks `IDXGISwapChain::Present`, `Present1`, `ResizeBuffers`, and swapchain creation via MinHook, upgrading DX11 games to Flip Model (`FLIP_DISCARD`, `ALLOW_TEARING`, waitable swapchains) with sub-millisecond hybrid/waitable/busy-wait pacing and exact NTSC rational targets (`5994/100`, `3996/100`, `2997/100`).
+- **Desktop Control Center (`ConsoleModePro.exe`):** Clean, console-first dark UI (`60 / 40 / 30 / Custom FPS` + Auto-Apply + Overlay toggles upfront, with **Ready Check**, **Display & Sync**, **App Settings**, and **Recent Activity** tucked into collapsible drawers). Includes built-in **Steam Library auto-discovery** (`steam://rungameid/` launch support + smart Unreal `-Win64-Shipping.exe` matching), fast 350ms Toolhelp process detection with automatic Hz/VRR restore on exit, and real-time FPS/frametime/API telemetry.
+- **M1 / M1.5 — Native C++20 DX11 & DX12 Hook (`ConsoleModePro.Hook.x64.dll`):** Hooks `IDXGISwapChain::Present`, `Present1`, `ResizeBuffers`, and swapchain creation via MinHook, with optional DX11 Flip Model upgrade (on early attach; Windows 11 handles windowed DX11 Flip Model natively), sub-millisecond hybrid/waitable/busy-wait pacing, and exact NTSC rational targets (`5994/100`, `3996/100`, `2997/100`).
 - **M2A — In-Game Quick Access Overlay:** Dear ImGui overlay rendered directly in DX11, DX12, Vulkan, and OpenGL games (compact bar / live graph / hidden startup options, `Alt+O` show/hide toggle, global master off switch, and live FPS/pacing menu via `Alt+Insert`, `Guide+A`, or `LB+RB+Back`).
 - **M2B — Hardware VRR Driver Control (`ConsoleModePro.Drivers.x64.dll`):** Direct NVIDIA G-Sync (NVAPI) and AMD FreeSync (ADLX v2.0) driver interrogation and crash-safe state toggling/restoration.
 - **M2C — Vulkan & OpenGL Hook Support:** Non-intrusive late-load hooks for `vulkan-1.dll` (+ direct ICD driver entrypoints) and `opengl32.dll` (`wglSwapBuffers` / `wglDeleteContext`), plus `PresentArbiter` protection against DXGI-interop double-pacing.
-- **M3A — FSR 4 & Upscaler Boost Manager (Optional):** Anti-cheat-aware deployment, `.cmpro.orig` backup, and SHA-256 one-click restore for user-supplied **OptiScaler** (`dxgi.dll`) and **RX 6000 FSR 4 shader overrides** (`amd_fidelityfx_upscaler_dx12.dll`).
-- **M3B — Built-In 2× Smooth Frames & Image Sharpening:** Zero-external-dependency native MIT compute/pixel post-processing inside `ConsoleModePro.Hook.x64.dll` (DX11 & DX12 Contrast-Adaptive Sharpening + universal swapchain 2× frame interpolation).
+- **M3A — FSR 4 & Upscaler Boost Manager (Optional, AMD GPUs):** Auto-shown on AMD GPUs (or via **Advanced Settings → App Settings**), providing anti-cheat-aware deployment, `.cmpro.orig` backup, and SHA-256 one-click restore for **OptiScaler** (`dxgi.dll`) and **RX 6000 FSR 4 shader overrides** (`amd_fidelityfx_upscaler_dx12.dll`).
 
 See [spec.md](./spec.md) for the full roadmap (including M4 Console-Grade Dynamic Automation).
 
@@ -61,25 +60,16 @@ Self-contained Windows bundles require no `.NET 8 SDK` or `Visual Studio 2022` t
 
 ## In-Game Overlay Controls & Customization
 
-- **Quick Access Menu (`Alt + Insert` or `Guide + A` / `LB + RB + View`)**: Adjust target FPS lock, swap pacing modes, toggle **2× Smooth Frames** / **Sharpening**, or click **Hide Overlay (Alt+O)** directly inside your game.
+- **Quick Access Menu (`Alt + Insert` or `Guide + A` / `LB + RB + View`)**: Adjust target FPS lock, swap pacing modes, or click **Hide Overlay (Alt+O)** directly inside your game.
 - **Instant Show / Hide Hotkey (`Alt + O`)**: Toggles the in-game FPS bar on or off at any time without opening the menu.
-- **Starting Bar Style (Per Game)**: Choose **Compact Bar**, **Live Frame-Time Graph**, or **Hidden (Press Alt+O to show)** under **Display & Smoothness**.
-- **Global Off Switch**: Uncheck **Enable in-game overlay for all games** under **App Settings** to disable the overlay completely across all games.
+- **Starting Bar Style (Per Game)**: Choose **Compact Bar**, **Live Frame-Time Graph**, or **Hidden (Press Alt+O to show)** under **Advanced Settings → Display & Sync**.
+- **Global Off Switch**: Uncheck **Enable in-game overlay for all games** under **Advanced Settings → App Settings** to disable the overlay completely across all games.
 
 ---
 
-## Built-In Smooth Frames & Sharpening (DX11 / DX12)
+## FSR 4 & Upscaler Boost (Optional — AMD RX 6000 / RX 7000 / RDNA)
 
-Under **Built-In Smooth Frames & Sharpening**, every DX11 or DX12 game can optionally enable:
-
-- **2× Smooth Frames:** Doubles perceived fluidity (e.g. `40 → 80 FPS` or `60 → 120 FPS`) directly inside the game's swapchain using native MIT motion-compensated interpolation (`F_mid`) with static-HUD preservation and zero game-folder modifications.
-- **Crisp Image Sharpening:** Adaptive Contrast-Adaptive Sharpening (`0% – 100%`) to restore crispness with negligible GPU cost.
-
----
-
-## FSR 4 & Upscaler Boost (Optional — RX 6000 / RX 7000 / RDNA)
-
-In **FSR 4 & Upscaler Boost**, choose your AMD GPU tier (**RX 6000**, **RX 7000**, **RDNA 2 iGPU**, or **RDNA 3 iGPU**) and click **Download OptiScaler & FSR 4 Files** — ConsoleMode Pro automatically fetches the official upstream releases from GitHub, verifies SHA-256 checksums, unpacks them into `%AppData%\ConsoleModePro\Upscalers\`, and wires them up for you (or you can still browse manual folders).
+Automatically visible on AMD GPUs (and toggleable for any GPU under **Advanced Settings → App Settings**). Choose your AMD GPU tier (**RX 6000**, **RX 7000**, **RDNA 2 iGPU**, or **RDNA 3 iGPU**) and click **Download OptiScaler & FSR 4 Files** — ConsoleMode Pro automatically fetches the official upstream releases from GitHub, verifies SHA-256 checksums, unpacks them into `%AppData%\ConsoleModePro\Upscalers\`, and wires them up for you (or you can still browse manual folders).
 
 - Safely deploys `dxgi.dll` + default `OptiScaler.ini` and `amd_fidelityfx_upscaler_dx12.dll` (`exact`, `lossy`, `4.1.2l-exact`, and `4.1.2l-lossy`) into single-player game folders (while automatically detecting read-only Windows `System32\amdxcffx64.dll` FSR 4 driver readiness).
 - Automatically blocks deployment if common online anti-cheat files/folders are detected.

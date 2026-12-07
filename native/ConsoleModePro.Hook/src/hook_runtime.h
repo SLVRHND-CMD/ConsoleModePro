@@ -45,32 +45,6 @@ uint32_t ActiveFlags();
 ipc::PacingMode CurrentPacingMode();
 bool WantAllowTearing();
 
-struct PresentBoundaryState {
-    bool should_process = false;
-    PacerTelemetry telemetry{};
-    int64_t target_interval_ns = 0;
-    bool fg_x2_enabled = false;
-    bool cas_enabled = false;
-    uint32_t sharpness_percent = 50;
-};
-
-PresentBoundaryState BeginPresentBoundary(ipc::GraphicsApi api, int depth_before);
-
-void DrawOverlayStep(
-    const PacerTelemetry& telemetry,
-    OverlayRenderCallback overlay_cb,
-    void* overlay_user_data,
-    bool allow_config_write = true);
-
-void FinishPresentBoundary(
-    ipc::GraphicsApi api,
-    const PacerTelemetry& telemetry,
-    uint32_t presented_fps_x100,
-    uint32_t generated_frame_delta,
-    uint32_t post_process_state_flags);
-
-void PrecisionWaitNs(int64_t wait_ns);
-
 bool ProcessPresentBoundary(
     ipc::GraphicsApi api,
     int depth_before,

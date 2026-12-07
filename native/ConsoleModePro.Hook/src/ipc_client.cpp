@@ -52,9 +52,6 @@ void IpcClient::Disconnect() {
             block_->avg_fps_x100 = 0;
             block_->last_frametime_us = 0;
             block_->active_flags = 0;
-            block_->presented_fps_x100 = 0;
-            block_->generated_frame_count = 0;
-            block_->post_process_state_flags = 0;
         }
         UnmapViewOfFile(const_cast<ipc::IpcBlock*>(block_));
         block_ = nullptr;
@@ -80,7 +77,6 @@ HookConfigSnapshot IpcClient::ReadConfig() {
         snapshot.target_fps_den = block_->target_fps_den == 0 ? 1u : block_->target_fps_den;
         snapshot.pacing_mode = static_cast<ipc::PacingMode>(block_->pacing_mode);
         snapshot.flags = block_->flags;
-        snapshot.sharpness_percent = block_->sharpness_percent > 100u ? 100u : block_->sharpness_percent;
     }
     return snapshot;
 }
@@ -90,10 +86,7 @@ void IpcClient::WriteTelemetry(
     uint64_t frame_count,
     uint64_t last_frametime_us,
     uint32_t avg_fps_x100,
-    uint32_t active_flags,
-    uint32_t presented_fps_x100,
-    uint32_t generated_frame_count,
-    uint32_t post_process_state_flags) {
+    uint32_t active_flags) {
     if (block_ == nullptr && !Connect()) {
         return;
     }
@@ -104,9 +97,6 @@ void IpcClient::WriteTelemetry(
     block_->last_frametime_us = last_frametime_us;
     block_->avg_fps_x100 = avg_fps_x100;
     block_->active_flags = active_flags;
-    block_->presented_fps_x100 = presented_fps_x100;
-    block_->generated_frame_count = generated_frame_count;
-    block_->post_process_state_flags = post_process_state_flags;
     block_->heartbeat_ms = GetTickCount64();
 }
 
@@ -116,8 +106,7 @@ void IpcClient::WriteOverlayOverride(
     uint32_t fps_den,
     ipc::PacingMode mode,
     ipc::OverlayHudMode hud_mode,
-    bool visible,
-    uint32_t overlay_feature_flags) {
+    bool visible) {
     if (block_ == nullptr && !Connect()) {
         return;
     }
@@ -127,7 +116,6 @@ void IpcClient::WriteOverlayOverride(
     block_->overlay_pacing_mode = static_cast<uint32_t>(mode);
     block_->overlay_hud_mode = static_cast<uint32_t>(hud_mode);
     block_->overlay_visible = visible ? 1u : 0u;
-    block_->overlay_feature_flags = overlay_feature_flags;
     block_->overlay_command_sequence = seq;
 }
 

@@ -77,7 +77,7 @@ public sealed class PrerequisiteChecker
         // 4. Windows permissions.
         checks.Add(_isElevated()
             ? new("Admin Permissions", PrerequisiteStatus.Pass, "Running as Administrator (works with elevated games).")
-            : new("Admin Permissions", PrerequisiteStatus.Warn, "Standard mode — games started as Administrator can't be attached."));
+            : new("Admin Permissions", PrerequisiteStatus.Warn, "Standard user mode — only elevate if a specific game runs as Administrator."));
 
         // 5. Monitor refresh rate capability.
         DisplayCapabilities caps = _displayService.GetPrimaryDisplayCapabilities();
@@ -128,7 +128,7 @@ public sealed class PrerequisiteChecker
         }
 
         // 8. Game executable location (needed for Launch Game).
-        if (string.IsNullOrWhiteSpace(profile.ExePath))
+        if (string.IsNullOrWhiteSpace(profile.ExePath) && !GameLauncher.IsValidSteamAppId(profile.SteamAppId))
         {
             checks.Add(new("Game Location", PrerequisiteStatus.Warn, "Not set — start the game yourself or click 'Locate Game…'."));
         }

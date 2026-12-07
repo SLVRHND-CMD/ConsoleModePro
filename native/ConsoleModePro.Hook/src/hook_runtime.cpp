@@ -30,7 +30,6 @@ std::atomic<bool> g_initialized{false};
 std::atomic<uint32_t> g_active_flags{0};
 std::atomic<uint32_t> g_current_pacing_mode{static_cast<uint32_t>(ipc::PacingMode::HybridWait)};
 std::atomic<bool> g_want_allow_tearing{false};
-std::atomic<uint32_t> g_generated_frame_count{0};
 
 void SyncConfigLocked(const HookConfigSnapshot& cfg) {
     if (cfg.config_sequence == g_last_config_seq) {
@@ -44,8 +43,6 @@ void SyncConfigLocked(const HookConfigSnapshot& cfg) {
         g_want_allow_tearing.store((cfg.flags & ipc::FlagAllowTearing) != 0u, std::memory_order_relaxed);
 
         const bool overlay_enabled = (cfg.flags & ipc::FlagEnableOverlay) != 0u;
-        const bool fg_2x = (cfg.flags & ipc::FlagFrameGenX2) != 0u;
-        const bool cas_enabled = (cfg.flags & ipc::FlagSpatialSharpen) != 0u;
 
         ipc::OverlayHudMode initial_hud = ipc::OverlayHudMode::Mini;
         if ((cfg.flags & ipc::FlagOverlayStartHidden) != 0u) {
@@ -60,36 +57,19 @@ void SyncConfigLocked(const HookConfigSnapshot& cfg) {
             cfg.target_fps_den,
             cfg.pacing_mode,
             overlay_enabled,
-            initial_hud,
-            fg_2x,
-            cas_enabled,
-            cfg.sharpness_percent);
+            initial_hud);
 
         if (overlay_enabled) {
             g_active_flags.fetch_or(ipc::FlagEnableOverlay, std::memory_order_relaxed);
         } else {
             g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
         }
-
-        if (fg_2x) {
-            g_active_flags.fetch_or(ipc::FlagFrameGenX2, std::memory_order_relaxed);
-        } else {
-            g_active_flags.fetch_and(~ipc::FlagFrameGenX2, std::memory_order_relaxed);
-        }
-
-        if (cas_enabled) {
-            g_active_flags.fetch_or(ipc::FlagSpatialSharpen, std::memory_order_relaxed);
-        } else {
-            g_active_flags.fetch_and(~ipc::FlagSpatialSharpen, std::memory_order_relaxed);
-        }
     } else {
         g_pacer.Configure(0, 1, ipc::PacingMode::HybridWait);
         g_current_pacing_mode.store(static_cast<uint32_t>(ipc::PacingMode::HybridWait), std::memory_order_relaxed);
         g_want_allow_tearing.store(false, std::memory_order_relaxed);
         g_overlay_state.SyncFromHostConfig(cfg.config_sequence, 0, 1, ipc::PacingMode::HybridWait, false);
-        g_active_flags.fetch_and(
-            ~(ipc::FlagEnableOverlay | ipc::FlagFrameGenX2 | ipc::FlagSpatialSharpen),
-            std::memory_order_relaxed);
+        g_active_flags.fetch_and(~ipc::FlagEnableOverlay, std::memory_order_relaxed);
     }
 }
 
@@ -131,7 +111,6 @@ bool Initialize() {
     g_active_flags.store(0, std::memory_order_relaxed);
     g_current_pacing_mode.store(static_cast<uint32_t>(ipc::PacingMode::HybridWait), std::memory_order_relaxed);
     g_want_allow_tearing.store(false, std::memory_order_relaxed);
-    g_generated_frame_count.store(0, std::memory_order_relaxed);
 
     g_initialized.store(true, std::memory_order_release);
     return true;
@@ -228,167 +207,75 @@ bool WantAllowTearing() {
     return g_want_allow_tearing.load(std::memory_order_relaxed);
 }
 
-void PrecisionWaitNs(int64_t wait_ns) {
-    if (wait_ns <= 0) {
-        return;
-    }
-
-    LARGE_INTEGER freq{};
-    LARGE_INTEGER start{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
-    if (freq.QuadPart <= 0) {
-        Sleep(static_cast<DWORD>(wait_ns / 1'000'000));
-        return;
-    }
-
-    const int64_t start_ns = (start.QuadPart * 1'000'000'000LL) / freq.QuadPart;
-    const int64_t deadline_ns = start_ns + wait_ns;
-
-    for (;;) {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        const int64_t now_ns = (now.QuadPart * 1'000'000'000LL) / freq.QuadPart;
-        const int64_t remaining = deadline_ns - now_ns;
-        if (remaining <= 0) {
-            break;
-        }
-        if (remaining > 2'000'000) {
-            Sleep(1);
-        } else {
-            YieldProcessor();
-        }
-    }
-}
-
-PresentBoundaryState BeginPresentBoundary(ipc::GraphicsApi api, int depth_before) {
-    PresentBoundaryState out{};
+bool ProcessPresentBoundary(
+    ipc::GraphicsApi api,
+    int depth_before,
+    OverlayRenderCallback overlay_cb,
+    void* overlay_user_data) {
     if (!g_initialized.load(std::memory_order_acquire)) {
-        return out;
+        return false;
     }
 
     if (!g_arbiter.ShouldProcessPresent(api, GetTickCount64(), depth_before)) {
-        return out;
+        return false;
     }
 
-    std::lock_guard<std::mutex> pacer_lock(g_pacer_mutex);
-
-    HookConfigSnapshot cfg{};
+    PacerTelemetry telemetry{};
+    uint32_t flags_snapshot = 0;
     {
-        std::lock_guard<std::mutex> ipc_lock(g_ipc_mutex);
-        cfg = g_ipc.ReadConfig();
-    }
+        std::lock_guard<std::mutex> pacer_lock(g_pacer_mutex);
 
-    SyncConfigLocked(cfg);
-    g_pacer.Pace();
-
-    out.should_process = true;
-    out.telemetry = g_pacer.Telemetry();
-    out.target_interval_ns = g_pacer.TargetIntervalNs();
-    if (out.telemetry.last_frametime_us > 0) {
-        g_overlay_state.PushFrameTimeMs(static_cast<float>(out.telemetry.last_frametime_us) / 1000.0f);
-    }
-
-    out.fg_x2_enabled = g_overlay_state.FrameGen2xEnabled();
-    out.cas_enabled = g_overlay_state.SpatialSharpenEnabled();
-    out.sharpness_percent = g_overlay_state.SharpnessPercent();
-    return out;
-}
-
-void DrawOverlayStep(
-    const PacerTelemetry& telemetry,
-    OverlayRenderCallback overlay_cb,
-    void* overlay_user_data,
-    bool allow_config_write) {
-    if (overlay_cb == nullptr || !g_initialized.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    std::lock_guard<std::mutex> pacer_lock(g_pacer_mutex);
-    if (!g_overlay_state.IsOverlayEnabled()) {
-        return;
-    }
-
-    const uint32_t flags_snapshot = g_active_flags.load(std::memory_order_relaxed);
-    bool config_changed = false;
-    overlay_cb(telemetry, flags_snapshot, g_overlay_state, config_changed, overlay_user_data);
-
-    if (allow_config_write && config_changed) {
-        g_pacer.Configure(
-            g_overlay_state.TargetFpsNum(),
-            g_overlay_state.TargetFpsDen(),
-            g_overlay_state.PacingMode());
-        g_current_pacing_mode.store(
-            static_cast<uint32_t>(g_overlay_state.PacingMode()),
-            std::memory_order_relaxed);
-
-        if (g_overlay_state.FrameGen2xEnabled()) {
-            g_active_flags.fetch_or(ipc::FlagFrameGenX2, std::memory_order_relaxed);
-        } else {
-            g_active_flags.fetch_and(~ipc::FlagFrameGenX2, std::memory_order_relaxed);
-        }
-        if (g_overlay_state.SpatialSharpenEnabled()) {
-            g_active_flags.fetch_or(ipc::FlagSpatialSharpen, std::memory_order_relaxed);
-        } else {
-            g_active_flags.fetch_and(~ipc::FlagSpatialSharpen, std::memory_order_relaxed);
+        HookConfigSnapshot cfg{};
+        {
+            std::lock_guard<std::mutex> ipc_lock(g_ipc_mutex);
+            cfg = g_ipc.ReadConfig();
         }
 
-        std::lock_guard<std::mutex> ipc_lock(g_ipc_mutex);
-        g_ipc.WriteOverlayOverride(
-            g_overlay_state.OverlayCommandSeq(),
-            g_overlay_state.TargetFpsNum(),
-            g_overlay_state.TargetFpsDen(),
-            g_overlay_state.PacingMode(),
-            g_overlay_state.HudMode(),
-            g_overlay_state.IsMenuOpen(),
-            g_overlay_state.OverlayFeatureFlags());
-    }
-}
+        SyncConfigLocked(cfg);
+        g_pacer.Pace();
 
-void FinishPresentBoundary(
-    ipc::GraphicsApi api,
-    const PacerTelemetry& telemetry,
-    uint32_t presented_fps_x100,
-    uint32_t generated_frame_delta,
-    uint32_t post_process_state_flags) {
-    if (!g_initialized.load(std::memory_order_acquire)) {
-        return;
-    }
+        telemetry = g_pacer.Telemetry();
+        if (telemetry.last_frametime_us > 0) {
+            g_overlay_state.PushFrameTimeMs(static_cast<float>(telemetry.last_frametime_us) / 1000.0f);
+        }
 
-    const uint32_t total_gen = generated_frame_delta > 0u
-        ? g_generated_frame_count.fetch_add(generated_frame_delta, std::memory_order_relaxed) + generated_frame_delta
-        : g_generated_frame_count.load(std::memory_order_relaxed);
+        flags_snapshot = g_active_flags.load(std::memory_order_relaxed);
+
+        if (overlay_cb != nullptr && g_overlay_state.IsOverlayEnabled()) {
+            bool config_changed = false;
+            overlay_cb(telemetry, flags_snapshot, g_overlay_state, config_changed, overlay_user_data);
+
+            if (config_changed) {
+                g_pacer.Configure(
+                    g_overlay_state.TargetFpsNum(),
+                    g_overlay_state.TargetFpsDen(),
+                    g_overlay_state.PacingMode());
+                g_current_pacing_mode.store(
+                    static_cast<uint32_t>(g_overlay_state.PacingMode()),
+                    std::memory_order_relaxed);
+
+                std::lock_guard<std::mutex> ipc_lock(g_ipc_mutex);
+                g_ipc.WriteOverlayOverride(
+                    g_overlay_state.OverlayCommandSeq(),
+                    g_overlay_state.TargetFpsNum(),
+                    g_overlay_state.TargetFpsDen(),
+                    g_overlay_state.PacingMode(),
+                    g_overlay_state.HudMode(),
+                    g_overlay_state.IsMenuOpen());
+            }
+        }
+    }
 
     if (telemetry.frame_count == 1 || (telemetry.frame_count % 8) == 0) {
-        const uint32_t flags_snapshot = g_active_flags.load(std::memory_order_relaxed);
         std::lock_guard<std::mutex> ipc_lock(g_ipc_mutex);
         g_ipc.WriteTelemetry(
             api,
             telemetry.frame_count,
             telemetry.last_frametime_us,
             telemetry.avg_fps_x100,
-            flags_snapshot,
-            presented_fps_x100,
-            total_gen,
-            post_process_state_flags);
-    }
-}
-
-bool ProcessPresentBoundary(
-    ipc::GraphicsApi api,
-    int depth_before,
-    OverlayRenderCallback overlay_cb,
-    void* overlay_user_data) {
-    PresentBoundaryState boundary = BeginPresentBoundary(api, depth_before);
-    if (!boundary.should_process) {
-        return false;
+            flags_snapshot);
     }
 
-    boundary.telemetry.presented_fps_x100 = boundary.telemetry.avg_fps_x100;
-    boundary.telemetry.post_process_state_flags = ipc::PostProcessNone;
-
-    DrawOverlayStep(boundary.telemetry, overlay_cb, overlay_user_data, true);
-    FinishPresentBoundary(api, boundary.telemetry, boundary.telemetry.avg_fps_x100, 0u, ipc::PostProcessNone);
     return true;
 }
 

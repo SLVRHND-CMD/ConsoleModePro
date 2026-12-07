@@ -38,8 +38,8 @@ public sealed class SessionOrchestratorTests
 
     private sealed class FakeNativeEngine : INativeEngineService
     {
-        public List<(string Exe, RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags, uint Sharpness)> AttachCalls { get; } = [];
-        public List<(RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags, uint Sharpness)> UpdateCalls { get; } = [];
+        public List<(string Exe, RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> AttachCalls { get; } = [];
+        public List<(RationalFps Fps, NativePacingMode Mode, NativeFeatureFlags Flags)> UpdateCalls { get; } = [];
         public int ClearCalls { get; private set; }
         public bool ShouldFailAttach { get; set; }
 
@@ -47,17 +47,17 @@ public sealed class SessionOrchestratorTests
 
         public NativeEngineStatus GetStatus() => new(true, "ConsoleModePro.Hook.x64.dll", true, 0, NativeGraphicsApi.DirectX12, 40.0, 25.0, false, NativeFeatureFlags.ForceFlipModel);
 
-        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50)
+        public NativeAttachResult AttachAndConfigure(string exeName, RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
         {
-            AttachCalls.Add((exeName, targetFps, pacingMode, flags, sharpnessPercent));
+            AttachCalls.Add((exeName, targetFps, pacingMode, flags));
             return ShouldFailAttach
                 ? new NativeAttachResult(false, 0, "Simulated attach failure")
                 : new NativeAttachResult(true, 1234, "Attached");
         }
 
-        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags, uint sharpnessPercent = 50)
+        public bool UpdateActiveConfig(RationalFps targetFps, NativePacingMode pacingMode, NativeFeatureFlags flags)
         {
-            UpdateCalls.Add((targetFps, pacingMode, flags, sharpnessPercent));
+            UpdateCalls.Add((targetFps, pacingMode, flags));
             return true;
         }
 
@@ -434,59 +434,46 @@ public sealed class SessionOrchestratorTests
         Assert.False(engine.UpdateCalls[1].Flags.HasFlag(NativeFeatureFlags.OverlayGraphMode));
     }
 
+    private sealed class ImmediateTestLauncher : IGameLauncher
+    {
+        public GameLaunchResult Launch(GameProfile profile) => new(true, 999, "Launched");
+        public bool IsProcessRunning(string exeName) => true;
+    }
+
     [Fact]
-    public void BuiltInFrameGen2xAndSharpening_PropagateFlagsSharpness_AndOverlayToggles()
+    public async Task LaunchAndActivate_WithAutoApply_AttachesImmediatelyInActiveAuto_AndRestoresOnExit()
     {
         var display = new FakeDisplayService();
         var engine = new FakeNativeEngine();
         var watcher = new FakeProcessWatcher();
         var store = new InMemoryConfigStore();
-
-        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
         var profile = new GameProfile
         {
-            ExeName = "m3b_game.exe",
-            DisplayName = "M3B Game",
+            ExeName = "steam_game.exe",
+            DisplayName = "Steam Game",
+            SteamAppId = "1245620",
             TargetFpsMode = TargetFpsMode.Balanced40,
             SyncStrategy = SyncStrategy.FixedIntegerRefresh,
-            EnableFrameGen2x = true,
-            EnableImageSharpening = true,
-            SharpeningStrengthPercent = 75
+            AutoApply = true
         };
+        store.Config.Profiles.Add(profile);
 
-        Assert.True(orchestrator.ActivateProfile(profile, isManual: true));
+        using var orchestrator = new SessionOrchestrator(display, engine, watcher, new NoOpVrrProvider(), store);
+        bool ok = await orchestrator.LaunchAndActivateAsync(
+            profile,
+            new ImmediateTestLauncher(),
+            TimeSpan.FromSeconds(2),
+            pollInterval: TimeSpan.FromMilliseconds(5));
+
+        Assert.True(ok);
+        Assert.Equal(SessionState.ActiveAuto, orchestrator.State);
         Assert.Single(engine.AttachCalls);
-        Assert.True(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.FrameGenX2));
-        Assert.True(engine.AttachCalls[0].Flags.HasFlag(NativeFeatureFlags.SpatialSharpen));
-        Assert.Equal(75u, engine.AttachCalls[0].Sharpness);
+        Assert.Equal([120], display.SetRefreshCalls);
 
-        // Zero sharpness suppresses SpatialSharpen flag cleanly
-        profile.SharpeningStrengthPercent = 0;
-        Assert.True(orchestrator.UpdateActiveProfileIfMatching(profile));
-        Assert.False(engine.UpdateCalls[0].Flags.HasFlag(NativeFeatureFlags.SpatialSharpen));
-        Assert.Equal(0u, engine.UpdateCalls[0].Sharpness);
+        watcher.TriggerExit("steam_game.exe");
 
-        // Overlay turning off FrameGenX2 and leaving SpatialSharpen on syncs back to active profile
-        var status = new NativeEngineStatus(
-            true,
-            "ConsoleModePro.Hook.x64.dll",
-            true,
-            1234,
-            NativeGraphicsApi.DirectX11,
-            40.0,
-            25.0,
-            true,
-            NativeFeatureFlags.EnableOverlay | NativeFeatureFlags.SpatialSharpen,
-            new OverlayOverrideSnapshot(
-                CommandSequence: 5,
-                TargetFps: new RationalFps(40, 1),
-                PacingMode: NativePacingMode.HybridWait,
-                HudMode: NativeOverlayHudMode.Mini,
-                MenuVisible: true,
-                OverlayFeatureFlags: NativeFeatureFlags.SpatialSharpen));
-
-        Assert.True(orchestrator.SyncFromOverlayIfChanged(status));
-        Assert.False(orchestrator.ActiveProfile!.EnableFrameGen2x);
-        Assert.True(orchestrator.ActiveProfile.EnableImageSharpening);
+        Assert.Equal(SessionState.Idle, orchestrator.State);
+        Assert.Equal(1, engine.ClearCalls);
+        Assert.Equal([120, 144], display.SetRefreshCalls);
     }
 }

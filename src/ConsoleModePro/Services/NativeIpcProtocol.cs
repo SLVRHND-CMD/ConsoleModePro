@@ -25,20 +25,8 @@ public enum NativeFeatureFlags : uint
     ForceFlipModel = 1u << 0,
     AllowTearing = 1u << 1,
     EnableOverlay = 1u << 2,
-    FrameGenX2 = 1u << 3,
-    FrameGenX3 = 1u << 4,
     OverlayStartHidden = 1u << 5,
-    OverlayGraphMode = 1u << 6,
-    SpatialSharpen = 1u << 7
-}
-
-[Flags]
-public enum NativePostProcessStateFlags : uint
-{
-    None = 0,
-    FrameGen2xActive = 1u << 0,
-    CasActive = 1u << 1,
-    Unsupported = 1u << 2
+    OverlayGraphMode = 1u << 6
 }
 
 /// <summary>
@@ -76,11 +64,5 @@ public unsafe struct NativeIpcBlock
     [FieldOffset(88)] public uint OverlayHudMode;
     [FieldOffset(92)] public uint OverlayVisible;
 
-    [FieldOffset(96)] public uint SharpnessPercent;
-    [FieldOffset(100)] public uint PresentedFpsX100;
-    [FieldOffset(104)] public uint GeneratedFrameCount;
-    [FieldOffset(108)] public uint PostProcessStateFlags;
-    [FieldOffset(112)] public uint OverlayFeatureFlags;
-
-    [FieldOffset(116)] public fixed byte Reserved[140];
+    [FieldOffset(96)] public fixed byte Reserved[160];
 }

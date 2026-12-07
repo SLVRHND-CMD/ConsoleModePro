@@ -1,4 +1,4 @@
-#include "consolemode/frame_gen_policy.h"
+#include "consolemode/dx12_queue_registry.h"
 #include "consolemode/frame_pacer.h"
 #include "consolemode/ipc_protocol.h"
 #include "consolemode/overlay_state.h"
@@ -397,73 +397,49 @@ void TestOverlayHudToggleAndInitialMode() {
     Expect(s.HudMode() == ipc::OverlayHudMode::Mini, "Changing initial HUD mode from host applies Mini");
 }
 
-void TestFrameGenPolicyAndScheduler() {
-    using namespace consolemode::ipc;
-    using namespace consolemode::policy;
+void TestDx12QueueRegistry() {
+    using consolemode::Dx12QueueRegistry;
 
-    // 1. Format classification & eligibility
-    Expect(ClassifyDxgiFormat(28u) == BackbufferFormatClass::Rgba8Unorm, "RGBA8 UNORM supported");
-    Expect(ClassifyDxgiFormat(29u) == BackbufferFormatClass::Rgba8Srgb, "RGBA8 sRGB supported");
-    Expect(ClassifyDxgiFormat(87u) == BackbufferFormatClass::Bgra8Unorm, "BGRA8 UNORM supported");
-    Expect(ClassifyDxgiFormat(91u) == BackbufferFormatClass::Bgra8Srgb, "BGRA8 sRGB supported");
-    Expect(ClassifyDxgiFormat(24u) == BackbufferFormatClass::Rgb10A2Unorm, "RGB10A2 supported");
-    Expect(ClassifyDxgiFormat(10u) == BackbufferFormatClass::Rgba16Float, "RGBA16F supported");
-    Expect(ClassifyDxgiFormat(999u) == BackbufferFormatClass::Unsupported, "Unknown format rejected");
+    constexpr uintptr_t kDev1 = 0x1000u;
+    constexpr uintptr_t kDev2 = 0x2000u;
+    constexpr uintptr_t kSwapChainA = 0xA000u;
+    constexpr uintptr_t kSwapChainB = 0xB000u;
+    constexpr uintptr_t kSwapChainWrapped = 0xC000u;
+    constexpr uintptr_t kPresentQueue = 0x1111u;
+    constexpr uintptr_t kSecondaryQueue = 0x2222u;
+    constexpr uintptr_t kBackgroundQueue = 0x3333u;
 
-    Expect(IsBackbufferEligibleForPostProcess(28u, 1920u, 1080u, 1u), "1080p 1x RGBA8 eligible");
-    Expect(!IsBackbufferEligibleForPostProcess(28u, 1920u, 1080u, 4u), "MSAA 4x rejected");
-    Expect(!IsBackbufferEligibleForPostProcess(28u, 32u, 1080u, 1u), "Tiny backbuffer width rejected");
-    Expect(!IsBackbufferEligibleForPostProcess(999u, 1920u, 1080u, 1u), "Unsupported DXGI format rejected");
+    Dx12QueueRegistry reg;
 
-    // 2. Post-process gating
-    Expect(ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, false, 0), "FG2x allowed on DX11");
-    Expect(ShouldRunFrameGen2x(GraphicsApi::DirectX12, FlagFrameGenX2, false, 0), "FG2x allowed on DX12");
-    Expect(!ShouldRunFrameGen2x(GraphicsApi::Vulkan, FlagFrameGenX2, false, 0), "FG2x skipped on Vulkan");
-    Expect(!ShouldRunFrameGen2x(GraphicsApi::OpenGL, FlagFrameGenX2, false, 0), "FG2x skipped on OpenGL");
-    Expect(!ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, true, 0), "FG2x skipped on DXGI_PRESENT_TEST");
-    Expect(!ShouldRunFrameGen2x(GraphicsApi::DirectX11, FlagFrameGenX2, false, 1), "FG2x skipped on nested present depth");
+    // 1. Authoritative swapchain queue cannot be clobbered by other DIRECT queues in ExecuteCommandLists
+    reg.RegisterAuthoritativeSwapChainQueue(kSwapChainA, kDev1, kPresentQueue);
+    Expect(reg.HasAuthoritativeQueue(kSwapChainA, kDev1), "Authoritative queue recorded");
+    reg.ObserveExecuteCommandLists(kDev1, kSecondaryQueue, 101u);
+    reg.ObserveExecuteCommandLists(kDev1, kBackgroundQueue, 202u);
+    Expect(reg.ResolveQueue(kSwapChainA, kDev1, 202u) == kPresentQueue,
+           "Authoritative swapchain queue preserved despite multi-queue ExecuteCommandLists");
 
-    Expect(ShouldRunSpatialSharpen(GraphicsApi::DirectX11, FlagSpatialSharpen, 50u, false, 0), "CAS allowed when sharpness > 0");
-    Expect(!ShouldRunSpatialSharpen(GraphicsApi::DirectX11, FlagSpatialSharpen, 0u, false, 0), "CAS skipped when sharpness == 0");
-    Expect(ClampSharpnessPercent(250u) == 100u, "Sharpness clamped to 100");
+    // 2. Wrapped swapchain pointer falls back to authoritative device queue before ExecuteCommandLists fallback
+    Expect(reg.ResolveQueue(kSwapChainWrapped, kDev1, 202u) == kPresentQueue,
+           "Wrapped swapchain resolves to authoritative device queue");
 
-    // 3. Midpoint FG wait scheduler
-    Expect(ComputeMidFrameWaitNs(25'000'000LL, 25'000'000LL, 6'000'000LL) == 12'500'000LL, "40 FPS midpoint wait is 12.5ms");
-    Expect(ComputeMidFrameWaitNs(25'000'000LL, 25'000'000LL, 23'000'000LL) < 12'500'000LL, "Heavy game workload trims midpoint wait");
-    Expect(ComputeMidFrameWaitNs(0LL, 20'000'000LL, 0LL) == 10'000'000LL, "Uncapped uses half measured interval");
-    Expect(ComputeMidFrameWaitNs(2'000'000LL, 2'000'000LL, 0LL) == 2'000'000LL, "Clamped at 2ms minimum wait");
-    Expect(ComputeMidFrameWaitNs(80'000'000LL, 80'000'000LL, 0LL) == 25'000'000LL, "Clamped at 25ms maximum wait");
+    // 3. UnregisterSwapChain removes swapchain-specific entry
+    reg.UnregisterSwapChain(kSwapChainA);
+    Expect(!reg.HasAuthoritativeQueue(kSwapChainA, 0), "UnregisterSwapChain removes swapchain entry");
 
-    // 4. Presented FPS math
-    Expect(ComputePresentedFpsX100(4000u, true) == 8000u, "40.00 -> 80.00 FPS with 2x FG");
-    Expect(ComputePresentedFpsX100(4000u, false) == 4000u, "Real FPS preserved when FG inactive");
-}
+    // 4. Late-injection fallback (no authoritative registration): prefers Present thread queue over background thread queue
+    reg.ObserveExecuteCommandLists(kDev2, kPresentQueue, 500u);
+    reg.ObserveExecuteCommandLists(kDev2, kBackgroundQueue, 600u);
+    Expect(!reg.HasAuthoritativeQueue(kSwapChainB, kDev2), "Fallback-only device is not marked authoritative");
+    Expect(reg.ResolveQueue(kSwapChainB, kDev2, 500u) == kPresentQueue,
+           "Late-injection prefers DIRECT queue submitting on Present thread");
+    Expect(reg.ResolveQueue(kSwapChainB, kDev2, 999u) == kBackgroundQueue,
+           "Unknown thread falls back to most recent device DIRECT queue");
 
-void TestOverlayPostProcessToggles() {
-    using namespace consolemode;
-
-    OverlayState s;
-    s.SyncFromHostConfig(10, 40, 1, ipc::PacingMode::HybridWait, true, ipc::OverlayHudMode::Mini, true, true, 80u);
-    Expect(s.FrameGen2xEnabled(), "Host sync enables FrameGen2x");
-    Expect(s.SpatialSharpenEnabled(), "Host sync enables SpatialSharpen");
-    Expect(s.SharpnessPercent() == 80u, "Host sync sets sharpness to 80");
-    Expect(s.OverlayFeatureFlags() == (ipc::FlagFrameGenX2 | ipc::FlagSpatialSharpen), "Packs both M3B flags");
-
-    const uint32_t seq0 = s.OverlayCommandSeq();
-    s.ToggleFrameGen2x();
-    Expect(!s.FrameGen2xEnabled(), "ToggleFrameGen2x turns FG2x off");
-    Expect(s.OverlayCommandSeq() == seq0 + 1, "ToggleFrameGen2x increments seq");
-    Expect(s.OverlayFeatureFlags() == ipc::FlagSpatialSharpen, "Only SpatialSharpen remains set");
-
-    s.ToggleSpatialSharpen();
-    Expect(!s.SpatialSharpenEnabled(), "ToggleSpatialSharpen turns CAS off");
-    Expect(s.OverlayFeatureFlags() == ipc::FlagNone, "Both flags cleared");
-
-    // Also applies when overlay UI itself is globally disabled
-    s.SyncFromHostConfig(11, 60, 1, ipc::PacingMode::HybridWait, false, ipc::OverlayHudMode::Hidden, true, false, 65u);
-    Expect(!s.IsOverlayEnabled(), "Overlay remains globally off");
-    Expect(s.FrameGen2xEnabled(), "FrameGen2x still syncs when overlay UI disabled");
-    Expect(s.SharpnessPercent() == 65u, "Sharpness still syncs when overlay UI disabled");
+    // 5. Clear resets all entries
+    reg.Clear();
+    Expect(reg.ResolveQueue(kSwapChainWrapped, kDev1, 101u) == 0u, "Clear empties DX12 queue registry");
+    Expect(reg.ResolveQueue(kSwapChainB, kDev2, 500u) == 0u, "Clear removes fallback entries");
 }
 
 } // namespace
@@ -477,8 +453,7 @@ int main() {
     TestVrrController();
     TestPresentArbiter();
     TestOverlayHudToggleAndInitialMode();
-    TestFrameGenPolicyAndScheduler();
-    TestOverlayPostProcessToggles();
+    TestDx12QueueRegistry();
 
     if (g_failures == 0) {
         std::cout << "All ConsoleModePro C++ native tests passed!\n";
